@@ -1,0 +1,365 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite} \usepackage{amsmath,amssymb,amsfonts} \usepackage{graphicx} \usepackage{textcomp} \usepackage{xcolor} \usepackage{booktabs} \usepackage{multirow} \usepackage{url} \usepackage{hyperref} \usepackage{array} \usepackage{tabularx} \usepackage{microtype} \usepackage{listings}
+
+\widowpenalty=10000 \clubpenalty=10000
+\parfillskip=0pt plus 0.5\columnwidth
+
+\hypersetup{ colorlinks=true, linkcolor=black, citecolor=blue, urlcolor=blue }
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  columns=fullflexible,
+  breaklines=true,
+  frame=single,
+  captionpos=b,
+}
+
+\begin{document}
+
+\title{Data-Oriented Design for Energy-Efficient\\LLM Inference on Embedded ARM}
+
+\author{\IEEEauthorblockN{Pablo Alessandro Santos Hugen} \IEEEauthorblockA{Federal University of Rio Grande do Sul \\ Institute of Informatics \\ Porto Alegre, RS, Brazil \\ pablo.hugen@inf.ufrgs.br}}
+
+\maketitle
+
+\begin{abstract}
+Large language model inference on embedded devices is constrained by energy, not compute. Recent work has benchmarked LLM energy consumption on platforms such as the Raspberry Pi~5, finding that quantization reduces energy by up to 79\% by shrinking the model. However, no study has investigated whether reorganizing how the inference engine itself accesses data --- independent of model size --- can yield additional energy savings. This paper applies Data-Oriented Design (DOD) principles to \texttt{ggml}, the tensor library underlying \texttt{llama.cpp}, targeting LLM inference on a Raspberry Pi~5 (ARM Cortex-A76). We first profile \texttt{ggml}'s inference path using ARM PMU hardware counters to identify cache-miss hotspots, then apply DOD transformations --- tiled matrix multiplication, KV-cache layout restructuring, and arena-based memory management --- to the identified bottlenecks. Each transformation is measured for its effect on cache misses, instructions, and energy consumption via the RPi~5 PMIC. Results show that DOD transformations reduce last-level cache misses by \textbf{XX\%} and energy per token by \textbf{XX\%}, on top of gains from quantization. We demonstrate a correlation between cache-miss reduction and energy savings, providing a mechanistic explanation that prior benchmarking studies lacked: the same principle that drives hardware near-data-processing --- reducing data movement --- can be exploited in software through data layout optimization.
+
+% TODO: Fill in XX% values after experiments
+\end{abstract}
+
+\begin{IEEEkeywords}
+data-oriented design, energy efficiency, LLM inference, embedded systems, ARM, cache optimization, llama.cpp, ggml.
+\end{IEEEkeywords}
+
+
+%% ====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+LLM inference is rapidly moving to embedded and edge devices. Raspberry Pi~5 boards can run quantized models up to 3B parameters at 10--16 tokens per second~\cite{islam2025}, and industrial deployments already use Mistral-7B on RPi~5 for real-time control~\cite{sze2017}. But energy is the binding constraint: a single LLaMA-3.1-8B inference session on RPi~5 consumes 6.5~Wh~\cite{alvarez2025} --- in a battery-powered system, this directly limits operational lifetime.
+
+Recent studies have systematically benchmarked this cost. Islam et al.~\cite{islam2025} measured four small language models on RPi~5, finding Llama~3.2 most efficient at 5.77~Wh per billion parameters. Husom et al.~\cite{husom2025} evaluated 28 quantized LLMs on RPi~4, showing that Q4 quantization reduces energy by up to 79\% versus FP16 baselines. Alvarez et al.~\cite{alvarez2025} derived scaling laws for LLM energy on RPi~5, reporting that quantum-inspired model compression reduces energy by 62\% through ``improved cache behavior'' and ``reduced memory bandwidth.'' At the datacenter scale, inference already accounts for over 90\% of LLM lifecycle energy~\cite{jegham2025, tokenpowerbench}.
+
+These studies share a common pattern: they optimize or benchmark the \emph{model} (fewer parameters, lower precision) but treat the inference \emph{engine} as a black box. None uses hardware performance counters to explain \emph{why} energy changes, and none investigates whether the engine's internal data layout affects energy consumption independent of model size. This gap persists across all layers of the stack:
+
+\begin{itemize}
+    \item \textbf{Model-level:} Quantization and compression reduce data volume~\cite{husom2025, alvarez2025}. Well studied.
+    \item \textbf{Instruction-level:} SIMD intrinsics and compiler flags accelerate hot kernels. Chen et al.~\cite{chen2024} rewrote \texttt{ggml} functions with ARM NEON, achieving 24$\times$ decode speedup --- but changed no data layouts.
+    \item \textbf{Data-layout-level:} How tensors, KV caches, and intermediate buffers are arranged in memory determines cache-hit rates, which determine energy. \textbf{Unexplored for LLM inference.}
+\end{itemize}
+
+The energy cost of data movement is well established: a DRAM access costs 173$\times$ more energy than a floating-point multiply~\cite{sze2017}. Carro's group has demonstrated this across hardware platforms --- VIMA achieves 93\% energy reduction by computing near memory~\cite{alves2022vima}, and CAM-based accelerators reduce communication from 41\% to 3\% of inference energy~\cite{delima2024}. At the software level, different convolution implementations with identical arithmetic but different data access patterns show measurably different energy on ARM~\cite{dolz2023}. Reckers et al.~\cite{reckers2026} recently noted that ``software-based strategies remain underexplored'' for energy-efficient embedded inference.
+
+Data-Oriented Design (DOD)~\cite{acton2014, fabian2018} is a software paradigm that reorganizes data layouts to maximize cache utilization. DOD is established in game engines and HPC~\cite{kelley2021} but has never been applied to LLM inference engines. This paper investigates whether DOD transformations to \texttt{ggml} --- the C tensor library underlying \texttt{llama.cpp} --- can reduce LLM inference energy on RPi~5. We make three contributions:
+
+\begin{enumerate}
+    \item We profile \texttt{ggml}'s inference path on RPi~5 using ARM PMU counters via our benchmarking tool \emph{turd}~\cite{turd}, identifying cache-miss hotspots in the decode loop.
+    \item We apply targeted DOD transformations to the identified hotspots and measure their individual and combined effects on cache behavior and energy consumption.
+    \item We demonstrate a correlation between cache-miss reduction and energy savings, providing the mechanistic explanation that prior benchmarking studies~\cite{islam2025, husom2025, alvarez2025} lacked.
+\end{enumerate}
+
+
+%% ====================================================================
+\section{Background}
+\label{sec:background}
+
+\subsection{Energy Cost of Data Movement}
+
+The energy hierarchy of modern processors strongly favors computation over data access. At 45nm, a 32-bit DRAM read costs 640~pJ versus 3.7~pJ for a floating-point multiply --- a 173$\times$ ratio~\cite{sze2017}. For LLM inference, where each token generation involves matrix--vector products over weight matrices and KV caches, energy is dominated by how many accesses hit cache versus DRAM.
+
+This principle has been demonstrated across hardware: VIMA reduces energy 93\% by placing compute near 3D-stacked memory~\cite{alves2022vima}; software-managed memory (SoMMA) reduces energy 11--12\% through compiler-directed data placement~\cite{jost2020}; and CNN memoization reduces DRAM transfers from 3.5~GB to 52~MB, cutting energy to 22\% of baseline~\cite{demoura2019}. Dolz et al.~\cite{dolz2023} showed that convolution algorithms with identical arithmetic but different data access patterns yield measurably different energy on ARM --- implicit im2col (few KiB L1 buffer) outperforms explicit im2col (441~MiB workspace) on energy despite identical results.
+
+Alvarez et al.~\cite{alvarez2025} explicitly attributed LLM compression energy savings on RPi~5 to ``improved cache behavior'' and noted that ``any reduction in memory bandwidth produces notable savings'' on CPU-only devices. But they optimized the \emph{model} (fewer parameters), not the \emph{engine} (better layout of the same parameters). This is the gap we address.
+
+\subsection{Data-Oriented Design}
+
+Data-Oriented Design (DOD) is a software paradigm that prioritizes data layout and access patterns over object abstractions~\cite{acton2014, fabian2018}. The core principles relevant to inference engines are:
+
+\begin{itemize}
+    \item \textbf{Struct-of-Arrays (SoA):} Fields accessed together stored contiguously. When iterating over one field of $N$ objects, SoA touches $N/k$ cache lines (where $k$ elements fit per line) versus $N$ for Array-of-Structs.
+    \item \textbf{Tiling:} Partitioning data into blocks that fit in a cache level, ensuring the working set remains resident during computation.
+    \item \textbf{Loop reordering:} Choosing iteration order to match data layout, converting strided access into sequential access.
+    \item \textbf{Arena allocation:} Pre-allocating memory from a contiguous region, eliminating fragmentation and ensuring spatial locality.
+\end{itemize}
+
+These principles are established in game engines~\cite{kelley2021} and HPC but have not been applied to LLM inference engines.
+
+\subsection{The ggml/llama.cpp Inference Stack}
+
+\texttt{llama.cpp}~\cite{llamacpp} is the dominant CPU-based LLM inference engine, used directly or via wrappers (Ollama, llama-cpp-python) in all recent embedded LLM studies~\cite{islam2025, husom2025, alvarez2025, reckers2026}. Its core is \texttt{ggml}, a C tensor library that:
+
+\begin{itemize}
+    \item Represents tensors as \texttt{ggml\_tensor} structs with up to 4 dimensions and byte strides for non-contiguous layouts.
+    \item Implements quantized GEMM kernels for formats Q4\_K\_M, Q8\_0, etc., with ARM NEON SIMD.
+    \item Manages a KV cache that grows with sequence length during autoregressive decoding.
+    \item Uses both linear (arena-style) and dynamic memory allocators.
+    \item Builds computation graphs as lazily-evaluated DAGs.
+\end{itemize}
+
+Chen et al.~\cite{chen2024} optimized \texttt{ggml} at the \emph{instruction level} --- rewriting hot functions (\texttt{ggml\_fp16\_to\_fp32\_row}, \texttt{ggml\_compute\_forward\_rms\_norm\_f32}) with NEON intrinsics and eliminating type conversions, achieving 24$\times$ decode speedup on ARMv9. Their work is orthogonal to ours: they optimized \emph{how instructions execute}, not \emph{how data is laid out for cache}.
+
+\subsection{Raspberry Pi 5 Memory Hierarchy}
+
+The RPi~5 uses the Broadcom BCM2712 SoC with four ARM Cortex-A76 cores:
+
+\begin{itemize}
+    \item 64~KB L1 data cache per core (4-way, 64-byte lines)
+    \item 512~KB L2 cache per core (8-way)
+    \item 2~MB shared L3 cache
+    \item 4~GB LPDDR4X at 4267~MHz (17~GB/s bandwidth)~\cite{islam2025}
+\end{itemize}
+
+For a Q4\_K\_M quantized 1B-parameter model, the weights occupy approximately 600--800~MB --- far exceeding all cache levels. During autoregressive decoding, each token generation requires a matrix--vector product over the full weight matrix, making weight access patterns critical. The KV cache grows with sequence length and can reach tens of MB, competing with weights for cache residency.
+
+
+%% ====================================================================
+\section{Methodology}
+\label{sec:methodology}
+
+\subsection{Approach Overview}
+
+Rather than prescribing DOD transformations a priori, we follow an empirical methodology:
+
+\begin{enumerate}
+    \item \textbf{Profile:} Run LLM inference on RPi~5 with ARM PMU counters enabled, identify which \texttt{ggml} operations cause the most cache misses.
+    \item \textbf{Analyze:} Examine the data access patterns of the cache-miss hotspots through a DOD lens --- where are the strided accesses, the working-set overflows, the allocation fragmentation?
+    \item \textbf{Transform:} Apply targeted DOD transformations to the hotspot code paths in \texttt{ggml}.
+    \item \textbf{Measure:} Re-profile with PMU counters and PMIC energy readings to quantify the impact.
+\end{enumerate}
+
+\subsection{Experimental Platform}
+
+All experiments run on a Raspberry Pi~5 (4~GB RAM):
+
+\begin{itemize}
+    \item BCM2712 SoC, 4$\times$ Cortex-A76 at 2.4~GHz
+    \item CPU frequency governor: \texttt{performance} (fixed 2.4~GHz)
+    \item Benchmark process pinned to core 0 via \texttt{taskset}
+    \item IRQ affinity directed away from core 0
+    \item Minimal OS (no desktop, SSH only)
+    \item Active cooling, ambient 22$\pm$1\textdegree C
+\end{itemize}
+
+\subsection{Model and Inference Configuration}
+
+We use \texttt{llama.cpp} with \texttt{ggml} as the inference backend, running:
+
+\begin{itemize}
+    \item \textbf{Model:} Llama~3.2 1B Instruct, Q4\_K\_M quantization ($\sim$770~MB)
+    \item \textbf{Context:} 512 tokens
+    \item \textbf{Batch size:} 1 (single-stream, edge-deployment scenario)
+    \item \textbf{Threads:} 1 (isolate single-core cache behavior)
+\end{itemize}
+
+Llama~3.2 1B was selected because Islam et al.~\cite{islam2025} identified it as the most energy-efficient model on RPi~5, and Q4\_K\_M was shown by Husom et al.~\cite{husom2025} to offer the best energy--accuracy trade-off among Q4 variants.
+
+\subsection{Measurement Infrastructure}
+
+\subsubsection{Hardware Performance Counters}
+
+We use \emph{turd}~\cite{turd}, our Zig-based benchmarking framework, extended with an ARM PMU backend via \texttt{perf\_event\_open}. For each decode step, turd records:
+
+\begin{itemize}
+    \item \texttt{cpu\_cycles}, \texttt{instructions} --- compute cost
+    \item \texttt{cache\_references}, \texttt{cache\_misses} --- last-level cache behavior
+    \item \texttt{branch\_misses} --- control flow overhead
+    \item \texttt{wall\_time} --- elapsed nanoseconds
+\end{itemize}
+
+We wrap individual \texttt{ggml} operations (GEMM, attention, normalization) to attribute cache misses to specific code paths.
+
+\subsubsection{Energy Measurement}
+
+The RPi~5 PMIC (RK806) exposes per-rail voltage and current via \texttt{vcgencmd pmic\_read\_adc}~\cite{jfikar2024}. We sample VDD\_CORE current/voltage before and after each inference run:
+
+$$ E_{\text{inference}} = \bar{P}_{\text{core}} \times t_{\text{wall}} $$
+
+PMIC readings are validated against a USB power meter (Fnirsi FNB58) at the USB-C input. Following Alvarez et al.~\cite{alvarez2025}, we subtract idle power (measured over 10 minutes) to isolate inference energy.
+
+\subsubsection{Statistical Method}
+
+Each configuration generates 128 tokens after 16 warmup tokens. We perform 50 inference runs per configuration. We report median and IQR. CPU thermal steady state is verified ($\Delta T < 2$\textdegree C across measurement window). Following Georges et al.~\cite{georges2007}, we report confidence intervals and test for normality before applying parametric statistics.
+
+\subsection{DOD Transformations}
+
+Based on profiling results, we apply transformations to the cache-miss hotspots identified in \texttt{ggml}. The candidate transformations are:
+
+\subsubsection{T1: Tiled GEMM for Quantized Matmul}
+
+\texttt{ggml}'s quantized matrix--vector multiplication (\texttt{ggml\_compute\_forward\_mul\_mat}) processes weight blocks sequentially. For models exceeding L2 cache, each pass through the weight matrix evicts previous data. We introduce cache-line-aware tiling: partition the weight matrix into tiles that fit in L1 (64~KB), process each tile completely before moving to the next. Tile dimensions tuned empirically for Cortex-A76.
+
+\subsubsection{T2: KV Cache Layout Restructuring}
+
+During autoregressive decoding, the attention mechanism accesses the KV cache repeatedly. The default layout stores K and V interleaved per layer. We restructure to separate K and V arrays with contiguous per-head storage, converting strided cross-head access into sequential within-head access.
+
+\subsubsection{T3: Arena-Based Scratch Buffer Management}
+
+\texttt{ggml} allocates intermediate computation buffers per operation. We consolidate all scratch buffers into a single pre-allocated arena, sized to fit in L2 (512~KB), with double-buffering between consecutive operations. This eliminates allocation overhead and ensures temporal locality of intermediate results.
+
+\subsubsection{T4: Decode-Loop Memory Access Reordering}
+
+The decode loop iterates over transformer layers sequentially. Each layer's output feeds the next, but intermediate tensors may be scattered in memory. We reorder memory allocation so that consecutive layers' inputs and outputs occupy adjacent memory regions, improving spatial locality and prefetcher effectiveness.
+
+% TODO: Confirm which transformations survive profiling — some may already
+% be well-optimized in ggml. Remove any that show <1% cache-miss reduction.
+
+
+%% ====================================================================
+\section{Profiling Results}
+\label{sec:profiling}
+
+% TODO: This section presents the initial profiling of unmodified ggml.
+% Key outputs:
+% - Breakdown of cache misses by ggml operation (GEMM, attention, norm, etc.)
+% - Identification of the top 2-3 cache-miss hotspots
+% - Analysis of WHY those operations have poor cache behavior
+
+\subsection{Cache-Miss Breakdown by Operation}
+
+% TODO: Table showing cache misses per operation during token decode
+
+\subsection{Hotspot Analysis}
+
+% TODO: For each hotspot, explain the data access pattern through DOD lens
+
+
+%% ====================================================================
+\section{Results}
+\label{sec:results}
+
+% TODO: Results of applying DOD transformations
+
+\subsection{Cache Behavior}
+
+% TODO: Table comparing cache misses before/after each transformation
+
+\begin{table}[h]
+    \centering
+    \caption{LLC Misses per Token Decode (median, $n=50$ runs $\times$ 128 tokens)}
+    \label{tab:cache_results}
+    \small
+    \begin{tabular}{lrrr}
+        \toprule
+        \textbf{Config} & \textbf{LLC Misses/tok} & \textbf{$\Delta$ vs Baseline} \\
+        \midrule
+        Baseline (stock ggml) & -- & -- \\
+        T1 (Tiled GEMM) & -- & --\% \\
+        T2 (KV Layout) & -- & --\% \\
+        T3 (Arena Scratch) & -- & --\% \\
+        T4 (Access Reorder) & -- & --\% \\
+        All Combined & -- & --\% \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{Energy per Token}
+
+\begin{table}[h]
+    \centering
+    \caption{Energy per Token (median, $n=50$ runs $\times$ 128 tokens)}
+    \label{tab:energy_results}
+    \small
+    \begin{tabular}{lrrrr}
+        \toprule
+        \textbf{Config} & \textbf{ms/tok} & \textbf{mJ/tok} & \textbf{$\Delta$E} & \textbf{tok/s} \\
+        \midrule
+        Baseline & -- & -- & -- & -- \\
+        T1 (Tiled GEMM) & -- & -- & --\% & -- \\
+        T2 (KV Layout) & -- & -- & --\% & -- \\
+        T3 (Arena Scratch) & -- & -- & --\% & -- \\
+        T4 (Access Reorder) & -- & -- & --\% & -- \\
+        All Combined & -- & -- & --\% & -- \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\subsection{Cache--Energy Correlation}
+
+% TODO: Scatter plot of LLC misses/tok vs mJ/tok across all configurations.
+% Each point = one configuration. Expected: near-linear.
+
+\subsection{Instruction Count and IPC}
+
+% TODO: Some transformations may increase instructions (tiling adds loop overhead)
+% but decrease energy. This proves energy is memory-bound, not compute-bound.
+
+
+%% ====================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{DOD as a Complement to Quantization}
+
+Quantization reduces energy by shrinking data --- fewer bits per weight means fewer cache misses per matrix--vector product. Husom et al.~\cite{husom2025} showed up to 79\% energy reduction from FP16 to Q3. DOD reduces energy by \emph{reorganizing} data --- same number of bits, but accessed in a cache-friendlier pattern. The two approaches are orthogonal: DOD transformations apply \emph{on top of} quantized models, providing additional savings that quantization alone cannot achieve.
+
+Alvarez et al.~\cite{alvarez2025} reported that model compression improves ``cache behavior'' on RPi~5. Our results show that engine-level layout optimization achieves a similar effect without changing the model.
+
+\subsection{DOD as Software-Level Near-Data Processing}
+
+Carro et al.\ demonstrated that data movement dominates neural network energy through hardware NDP~\cite{alves2022vima, delima2024, cordeiro2022}. Dolz et al.~\cite{dolz2023} showed that software algorithm choice affects energy through cache behavior on ARM. Our results extend this chain: DOD transformations to the inference engine achieve measurable energy reduction on commodity ARM hardware through the same mechanism --- reducing data movement through the cache hierarchy --- without specialized hardware or model changes.
+
+\subsection{Relationship to Instruction-Level Optimization}
+
+Chen et al.~\cite{chen2024} optimized \texttt{ggml} for ARMv9 via NEON intrinsics, achieving 24$\times$ decode speedup. Their work is fully orthogonal to ours: they optimize instruction throughput (SIMD, type conversion elimination); we optimize data access patterns (tiling, layout, allocation). The two can be combined. Our DOD transformations would yield energy savings even on an already-NEON-optimized build.
+
+\subsection{Limitations}
+
+\begin{itemize}
+    \item \textbf{Single model:} Results are for Llama~3.2 1B Q4\_K\_M. Generalizability to larger models or different quantization formats requires further study.
+    \item \textbf{Board-level energy:} PMIC measures the core power rail, not per-instruction energy.
+    \item \textbf{Single platform:} Optimal tile sizes and relative impact depend on Cortex-A76 cache geometry.
+    \item \textbf{Upstream viability:} Some transformations may conflict with \texttt{ggml}'s multi-backend architecture or GPU code paths. We evaluate on the CPU path only.
+\end{itemize}
+
+
+%% ====================================================================
+\section{Related Work}
+\label{sec:related}
+
+\subsection{LLM Energy on Embedded Devices}
+
+Islam et al.~\cite{islam2025} benchmarked TinyLlama, Llama~3.2, Gemma~2, and Phi-3 Mini on RPi~5 using an Otii Ace Pro at 100~Hz, finding Llama~3.2 most efficient (5.77~Wh/B). Husom et al.~\cite{husom2025} evaluated 28 quantized LLMs on RPi~4 with a Joulescope JS110 at 2~MHz, showing Q4 quantization reduces energy up to 79\%. Alvarez et al.~\cite{alvarez2025} derived scaling laws on RPi~5, finding energy scales linearly with token count and that model compression reduces energy by 62\% through ``improved cache behavior.'' All three studies treat the inference engine as a black box and do not use hardware performance counters. Our work opens the box: we profile \texttt{ggml}'s cache behavior and optimize its data layout.
+
+Reckers et al.~\cite{reckers2026} measured LLM inference energy across GPU generations for embedded code generation, concluding that ``software-based strategies remain underexplored.'' Their work used Ollama (wrapping \texttt{llama.cpp}) on desktop GPUs; we target the same software stack on embedded ARM.
+
+At datacenter scale, Jegham et al.~\cite{jegham2025} benchmarked 30 LLMs and found inference accounts for over 90\% of lifecycle energy. Niu et al.~\cite{tokenpowerbench} introduced TokenPowerBench, the first phase-aware (prefill vs.\ decode) power benchmark for LLM inference.
+
+\subsection{Hardware Approaches to Data Movement Reduction}
+
+Carro's group has demonstrated that data movement dominates neural network energy across hardware platforms. VIMA~\cite{alves2022vima} processes 8~KB vectors near 3D-stacked memory, achieving 26$\times$ speedup and 93\% energy reduction. Cordeiro et al.~\cite{cordeiro2022} applied VIMA to ML kernels, finding 32 x86 cores needed to match NDP's single-thread CNN energy. The CAM-only DNN compiler~\cite{delima2024} reduces communication from 41\% to 3\% of inference energy through data-flow optimization. ReRAM-based designs~\cite{demoura2024reram, demoura2024gloria} eliminate data movement for matrix--vector multiplication, achieving 6.4--7.5$\times$ energy improvements. These hardware approaches prove the principle; our work demonstrates that software data layout optimization exploits the same lever on commodity hardware.
+
+\subsection{Software-Level CNN Energy Optimization}
+
+De Moura et al.~\cite{demoura2019} proposed CNN memoization, replacing convolutions with hash-table lookups. For YOLOv3-tiny, they achieved 3.5$\times$ speedup and reduced energy to 22\% of baseline with 7.4\% accuracy loss, reducing DRAM transfer from 3.5~GB to 52~MB. Their approach changes \emph{what} is computed; ours changes \emph{how} data is arranged. SoMMA~\cite{jost2020} reduces energy 11--12\% through compiler-managed scratchpad memory, sharing our insight that software memory management can outperform hardware-only caching.
+
+\subsection{Convolution Algorithm Energy on ARM}
+
+Dolz et al.~\cite{dolz2023} compared four convolution algorithms on Jetson ARM platforms, finding that implicit im2col (few KiB L1 buffer) outperforms explicit im2col (441~MiB workspace) on energy despite identical arithmetic --- effectively demonstrating a DOD transformation. They also showed that maximum throughput does not equal maximum energy efficiency: power-capped modes with fewer threads achieved 67\% better images/Joule at 40\% less throughput. Their work measured total power via INA3221 but did not use PMU counters. Our work extends their finding from CNN convolutions to LLM inference and provides the mechanistic explanation via cache-miss correlation.
+
+\subsection{Instruction-Level Optimization of llama.cpp}
+
+Chen et al.~\cite{chen2024} optimized \texttt{ggml} for ARMv9 (Yitian 710), rewriting hot functions (\texttt{ggml\_fp16\_to\_fp32\_row}, \texttt{ggml\_compute\_forward\_rms\_norm\_f32}) with NEON intrinsics and eliminating fp16$\to$fp32 type conversions. They achieved 24$\times$ decode speedup over Python transformers and 1.68$\times$ over stock \texttt{llama.cpp}. Their optimizations are entirely at the instruction level --- no data layout changes, no tiling, no cache blocking. Our DOD transformations are orthogonal and additive.
+
+\subsection{Data-Oriented Design}
+
+Acton~\cite{acton2014} introduced DOD to game development, emphasizing cache-friendly data layout. Fabian~\cite{fabian2018} systematized the principles. Kelley~\cite{kelley2021} demonstrated DOD in Zig with first-class SoA support. To our knowledge, no prior work has applied DOD principles to an LLM inference engine or measured the energy impact of data layout transformations on neural network inference.
+
+
+%% ====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+Data layout matters for LLM inference energy on embedded ARM. Prior work benchmarked energy~\cite{islam2025, husom2025, alvarez2025} or optimized models (quantization, compression) and instructions (SIMD). We demonstrate that Data-Oriented Design transformations applied to \texttt{ggml}'s data access patterns reduce cache misses by \textbf{XX\%} and energy per token by \textbf{XX\%} on a Raspberry Pi~5, on top of quantization gains. The correlation between cache-miss reduction and energy savings confirms that the same principle driving hardware NDP~\cite{alves2022vima, delima2024} --- reducing data movement --- can be exploited in software through data layout optimization.
+
+These results suggest that inference engine data layout should be treated as a first-class optimization target alongside quantization, pruning, and SIMD vectorization.
+
+% TODO: Fill in XX% after experiments
+
+
+%% ====================================================================
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
