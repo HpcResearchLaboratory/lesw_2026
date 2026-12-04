@@ -4,6 +4,11 @@ paper_readings.md
 references.md
 papers/
 vendor/llama.cpp/build/
+failed_attempts.md
+results/
+patches/
+doc/figures/.venv/
+doc/figures/src/
 *.aux
 *.bbl
 *.blg
