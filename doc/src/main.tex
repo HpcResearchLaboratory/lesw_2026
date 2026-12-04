@@ -11,18 +11,18 @@
 
 \begin{document}
 
-\title{turd: Integrated PMU and Energy Measurement\\for LLM Inference on Embedded ARM}
+\title{Profiling-Guided Energy Optimization of\\Quantized LLM Inference on Embedded ARM}
 
 \author{\IEEEauthorblockN{Pablo Alessandro Santos Hugen} \IEEEauthorblockA{Federal University of Rio Grande do Sul \\ Institute of Informatics \\ Porto Alegre, RS, Brazil \\ pablo.hugen@inf.ufrgs.br}}
 
 \maketitle
 
 \begin{abstract}
-Existing studies of LLM inference energy on embedded ARM devices rely on external power meters and treat the inference engine as a black box. We present \emph{turd}, an open-source benchmarking framework that integrates ARM PMU hardware counters with Raspberry Pi~5 PMIC energy readings through direct VideoCore firmware mailbox ioctl, requiring no external instrumentation. Using turd, we conduct the first hardware-performance-counter analysis of quantized LLM inference on RPi~5 across four quantization levels, three thread configurations, and four CPU frequencies. Our measurements reveal three findings invisible to external power meters: (1)~quantization format determines whether inference is compute-bound (Q4\_K\_M: IPC~2.81, 20\% backend stalls) or memory-bound (Q8\_0: IPC~1.09, 65\% stalls), explaining why Q3 is not always more efficient than Q4; (2)~increasing thread count from 1 to 4 collapses Q8\_0's IPC from 1.49 to 0.71 as cores compete for memory bandwidth --- a data-partitioning anti-pattern; and (3)~reducing CPU frequency from 2.4~GHz to 1.5~GHz saves 41--46\% energy because the memory subsystem, not the CPU, is the bottleneck. These insights yield a PMU-guided configuration strategy --- selecting thread count and frequency based on measured backend stall percentage --- that reduces inference energy by up to 46\% with zero changes to the inference engine.
+Quantized LLM inference on embedded ARM devices is energy-constrained, yet existing studies rely on external power meters that measure energy without explaining its microarchitectural causes. We present \emph{turd}, an open-source benchmarking framework that integrates ARM PMU hardware counters with Raspberry Pi~5 PMIC energy readings through direct VideoCore firmware mailbox ioctl, requiring no external instrumentation. Using turd, we conduct the first hardware-performance-counter analysis of quantized LLM inference on RPi~5 and discover that quantization format determines whether inference is compute-bound or memory-bound---a distinction invisible to external meters. This insight yields a PMU-guided configuration strategy: by measuring backend stall percentage during a short calibration run, we select the optimal CPU frequency and thread count per quantization format. For memory-bound Q8\_0 (64.5\% backend stalls), reducing frequency from 2.4~GHz to 1.5~GHz saves 41\% energy with only 17\% throughput loss; adding threads beyond 1 is counterproductive as IPC collapses from 1.49 to 0.71. For compute-bound Q4\_K\_M (20\% stalls), 2 threads at 1.5~GHz provides the best energy-throughput balance. These findings explain, for the first time, why Q4 quantization is more energy-efficient than Q3 (dequantization overhead exceeds cache savings) and why Q8\_0 marks a cache-capacity cliff (IPC drops from 2.81 to 1.09). The optimization requires zero changes to the inference engine.
 \end{abstract}
 
 \begin{IEEEkeywords}
-benchmarking, LLM inference, energy efficiency, hardware performance counters, DVFS, ARM, Raspberry Pi, embedded systems.
+LLM inference, energy efficiency, hardware performance counters, DVFS, quantization, embedded systems, ARM, Raspberry Pi, data-oriented design.
 \end{IEEEkeywords}
 
 
@@ -30,138 +30,142 @@ benchmarking, LLM inference, energy efficiency, hardware performance counters, D
 \section{Introduction}
 \label{sec:intro}
 
-LLM inference on embedded devices is energy-constrained. A single Llama~3.2~1B session on a Raspberry Pi~5 consumes 30--57~J depending on configuration, and in battery-powered systems the energy budget directly determines operational lifetime.
+Artificial intelligence inference is rapidly migrating from datacenters to edge and embedded devices. Large language models, once confined to GPU clusters, now run on single-board computers: a Raspberry Pi~5 can execute quantized models up to 3B parameters at 5--16 tokens per second~\cite{islam2025}. This migration is driven by latency, privacy, and cost requirements, but it introduces a hard constraint absent in datacenters: \emph{energy}. A single Llama~3.2~1B inference session on RPi~5 consumes 30--57~J depending on configuration, and in battery-powered deployments the energy budget directly determines operational lifetime. At datacenter scale, inference already accounts for over 90\% of LLM lifecycle energy~\cite{jegham2025}.
 
-Recent studies have benchmarked this cost with external power meters: Islam et al.~\cite{islam2025} used an Otii Ace Pro at 100~Hz, Husom et al.~\cite{husom2025} used a Joulescope at 2~MHz, and Alvarez et al.~\cite{alvarez2025} used an inline USB-C meter. These instruments measure total board power accurately but cannot explain \emph{why} different configurations consume different energy. Husom et al.\ found that Q3 quantization sometimes consumes more energy than Q4 but could not explain the cause. Alvarez et al.\ attributed compression savings to ``improved cache behavior'' without measuring cache behavior.
+The primary energy optimization lever on embedded devices is \emph{quantization}: reducing weight precision from 16-bit floating point to 4-bit or 3-bit integers. Husom et al.~\cite{husom2025} evaluated 28 quantized LLMs on Raspberry Pi~4, showing that 4-bit quantization reduces energy by up to 79\% versus FP16. However, they also found that more aggressive quantization does not always help: ``q3 variants consume more energy than q4 variants'' for some models, and ``architecture and optimization play a greater role in inference speed than parameter count''---without further explanation. Alvarez et al.~\cite{alvarez2025} derived scaling laws for LLM energy on RPi~5 and attributed model compression savings to ``improved cache behavior,'' but did not measure cache behavior directly. Islam et al.~\cite{islam2025} benchmarked four models on RPi~5 with an external power meter but acknowledged ``no analysis of why at the microarchitectural level.''
 
-The missing layer is \emph{hardware performance counters} (PMU). ARM Cortex-A76 provides per-core counters for cache misses, instruction throughput, backend stalls, and TLB behavior --- exactly the metrics that explain energy differences between configurations. No existing energy measurement tool for RPi~5 integrates PMU counters with energy readings.
+The common limitation across these studies is \emph{instrumentation}: external power meters (Joulescope~\cite{husom2025}, Otii Ace Pro~\cite{islam2025}, USB-C meters~\cite{alvarez2025}) accurately measure total board energy but cannot attribute it to microarchitectural causes. The critical metrics that explain energy differences---cache miss rates, instructions per cycle (IPC), pipeline stalls, TLB behavior---require \emph{hardware performance counters} (PMU), which none of these studies employed. This leaves a gap between observation (``Q3 is worse than Q4'') and explanation.
 
-We present \emph{turd}\footnote{\url{https://sr.ht/~phugen/turd/}}, a benchmarking framework written in Zig that fills this gap. turd integrates:
+We fill this gap with \emph{turd}\footnote{\url{https://sr.ht/~phugen/turd/}}, a benchmarking framework that integrates ARM PMU counters with Raspberry Pi~5 PMIC energy readings in a single tool, requiring no external instrumentation. Using turd, we discover that quantization format determines whether inference is \emph{compute-bound} (high IPC, low pipeline stalls) or \emph{memory-bound} (low IPC, high stalls)---a distinction with direct practical consequences. Memory-bound workloads waste energy at high CPU frequencies because the processor is stalled on DRAM regardless of clock speed. We exploit this insight with a PMU-guided configuration strategy---selecting CPU frequency and thread count based on measured backend stall percentage---that reduces inference energy by up to 46\% with zero changes to the inference engine.
 
-\begin{itemize}
-    \item \textbf{ARM PMU counters} via \texttt{perf\_event\_open}: cycles, instructions, L1D/LLC cache misses, dTLB misses, frontend/backend stalls, page faults --- 15 hardware events measured per benchmark iteration.
-    \item \textbf{RPi~5 PMIC energy} via direct ioctl to \texttt{/dev/vcio\_gencmd} using the VideoCore firmware mailbox (tag \texttt{GET\_GENCMD\_RESULT}, 0x00030080). A background thread samples VDD\_CORE current and voltage at 100~Hz; energy is computed by trapezoidal integration of $P(t) = I(t) \times V(t)$.
-    \item \textbf{Statistical benchmarking}: configurable warmup, multiple runs, median/IQR/stddev reporting, outlier detection.
-\end{itemize}
-
-Using turd, we conduct a three-dimensional exploration of LLM inference energy on RPi~5: quantization format $\times$ thread count $\times$ CPU frequency. Our contributions are:
+Our contributions are:
 
 \begin{enumerate}
-    \item \textbf{turd}: an open-source tool that provides correlated PMU and energy data for RPi~5 with no external instrumentation, reading the PMIC directly via firmware mailbox ioctl.
-    \item \textbf{Microarchitectural analysis}: per-token decode metrics isolated via differential measurement, revealing two competing mechanisms (data volume vs.\ dequantization cost) and a cache-capacity cliff at Q8\_0.
-    \item \textbf{PMU-guided configuration}: thread count and DVFS selection based on backend stall percentage, reducing energy up to 46\% with zero code changes to the inference engine.
+    \item \textbf{turd}: an open-source tool providing correlated PMU counters and PMIC energy data for RPi~5, reading the PMIC directly via VideoCore firmware mailbox ioctl at 100~Hz.
+    \item \textbf{Microarchitectural analysis}: per-token decode metrics revealing two competing energy mechanisms (data volume vs.\ dequantization cost), a cache-capacity cliff at Q8\_0, and a thread-scaling anti-pattern.
+    \item \textbf{PMU-guided configuration}: a DVFS and thread selection strategy based on backend stall percentage, achieving 41--46\% energy reduction with zero code changes.
 \end{enumerate}
 
 
 %% ====================================================================
-\section{Background}
+\section{Background and Related Work}
 \label{sec:background}
 
 \subsection{Energy Cost of Data Movement}
 
-A 32-bit DRAM access costs 640~pJ versus 3.7~pJ for a floating-point multiply --- 173$\times$~\cite{sze2017}. This gap drives hardware NDP solutions~\cite{alves2022vima, delima2024} and motivates software-level data layout optimization. Reckers et al.~\cite{reckers2026} recently noted that ``software-based strategies remain underexplored'' for energy-efficient embedded AI.
+The energy hierarchy of modern processors strongly favors computation over data access. At 45nm, a 32-bit DRAM read costs 640~pJ versus 3.7~pJ for a floating-point multiply---a 173$\times$ ratio~\cite{sze2017}. This gap has driven hardware-level solutions: near-data processing architectures such as VIMA~\cite{alves2022vima} achieve 93\% energy reduction by placing compute units adjacent to 3D-stacked memory, and CAM-based accelerators~\cite{delima2024} reduce communication overhead from 41\% to 3\% of inference energy through compiler-level data-flow optimization. At the software level, Dolz et al.~\cite{dolz2023} showed that convolution algorithms with identical arithmetic but different data access patterns yield measurably different energy on ARM Jetson platforms---implicit im2col (few KiB L1 buffer) outperforms explicit im2col (441~MiB workspace) on energy efficiency. Reckers et al.~\cite{reckers2026} recently noted that ``software-based strategies remain underexplored'' for energy-efficient embedded AI.
 
-\subsection{Quantization as Data Layout}
+\subsection{LLM Quantization as Data Layout}
 
-LLM quantization determines three properties relevant to energy: data volume (Q4 is ${\sim}4\times$ smaller than FP16), block structure (block sizes range from 136 to 1680~bytes), and dequantization cost (lower-bit formats require more ALU work). From a Data-Oriented Design perspective~\cite{acton2014, fabian2018}, quantization format selection is a data-layout decision that determines how weight data flows through the cache hierarchy.
+LLM quantization reduces weight precision through block-based formats. In \texttt{llama.cpp}~\cite{llamacpp}, each format defines a block struct that determines three properties relevant to energy: (1)~\emph{data volume}---Q4 weights occupy ${\sim}0.5$ bytes per parameter versus 2 bytes for FP16; (2)~\emph{block structure}---\texttt{block\_q6\_Kx8} is 1680~bytes versus 1152~bytes for \texttt{block\_q4\_Kx8}, affecting cache line utilization; and (3)~\emph{dequantization cost}---lower-bit formats require more ALU work to unpack values into floating-point for computation.
+
+From a Data-Oriented Design (DOD) perspective~\cite{acton2014, fabian2018}, quantization format selection is a data-layout decision: it determines how weight data is organized in memory and how it flows through the cache hierarchy during inference. The energy-optimal format is not necessarily the smallest---it is the one that minimizes the \emph{total} energy from both data movement and dequantization computation.
 
 \subsection{DVFS and Thread Scaling}
 
-DVFS adjusts CPU frequency and voltage; power scales as $P \propto V^2 f$. For memory-bound workloads, reducing frequency barely affects throughput but significantly reduces power. Thread scaling partitions data across cores with private L1/L2 caches but shares memory bandwidth --- adding threads to a bandwidth-bound workload increases power without proportional throughput gain. Dolz et al.~\cite{dolz2023} showed that maximum throughput does not equal maximum energy efficiency for CNN inference on ARM.
+Dynamic Voltage and Frequency Scaling (DVFS) adjusts CPU clock speed and supply voltage; power scales as $P \propto V^2 f$. For a memory-bound workload where the CPU is stalled waiting for DRAM, reducing frequency barely affects throughput but significantly reduces power: total energy $E = P \times t$ decreases when the power reduction exceeds the time increase.
+
+Thread scaling partitions work across cores, each with private L1 and L2 caches but sharing main memory bandwidth. For bandwidth-bound workloads, adding threads increases power (more active cores) without proportional throughput gain, as all cores compete for the same memory bus. Dolz et al.~\cite{dolz2023} demonstrated this for CNN inference on ARM: power-capped modes with fewer threads achieved 67\% better images/Joule at 40\% less throughput.
+
+\subsection{LLM Energy Measurement on Embedded Devices}
+
+Islam et al.~\cite{islam2025} benchmarked TinyLlama, Llama~3.2, Gemma~2, and Phi-3 on RPi~5 using an Otii Ace Pro at 100~Hz, finding Llama~3.2 most efficient at 5.77~Wh per billion parameters. Husom et al.~\cite{husom2025} evaluated 28 quantized LLMs on RPi~4 with a Joulescope JS110 at 2~MHz sampling rate. Alvarez et al.~\cite{alvarez2025} derived scaling laws on RPi~5 and MacBook M2, finding energy scales linearly with token count and model compression reduces energy by 62\%. All three studies use external power meters and do not employ hardware performance counters.
+
+Chen et al.~\cite{chen2024} optimized \texttt{ggml} (the tensor library underlying \texttt{llama.cpp}) for ARMv9 via NEON intrinsics, achieving 24$\times$ decode speedup. Their optimizations are entirely at the instruction level---SIMD vectorization, compiler flags, type conversion elimination---with no data layout or system-level changes. At datacenter scale, Niu et al.~\cite{tokenpowerbench} introduced TokenPowerBench with phase-aware (prefill vs.\ decode) energy measurement, and Jegham et al.~\cite{jegham2025} benchmarked 30 LLMs' environmental footprint.
+
+De Moura et al.~\cite{demoura2019} proposed software-based CNN memoization, reducing DRAM transfers from 3.5~GB to 52~MB and energy to 22\% of baseline. SoMMA~\cite{jost2020} reduces energy 11--12\% through compiler-managed scratchpad memory. These software approaches demonstrate the data-movement principle we confirm at the system configuration level.
 
 
 %% ====================================================================
-\section{turd: Design and Implementation}
-\label{sec:turd}
+\section{Methodology}
+\label{sec:methodology}
 
-\subsection{Architecture}
+\subsection{turd: Design and Implementation}
 
-turd is a statically-linked Zig binary that benchmarks arbitrary command-line programs. For each iteration, it:
+\emph{turd} is a statically-linked benchmarking framework written in Zig that provides correlated hardware performance counter and energy data for command-line workloads. Its architecture consists of two measurement subsystems operating in parallel during each benchmark iteration:
 
-\begin{enumerate}
-    \item Opens 15 ARM PMU counters via \texttt{perf\_event\_open} in system-wide mode (\texttt{pid=-1, cpu=0}). Each counter is an independent file descriptor (no grouping), allowing more events than hardware counter registers via kernel multiplexing.
-    \item Spawns a background PMIC sampling thread that reads VDD\_CORE current and voltage at 100~Hz via ioctl to \texttt{/dev/vcio\_gencmd}. Samples are stored in an 8192-entry atomic ring buffer.
-    \item For each benchmark iteration: resets and enables all PMU counters, records start timestamp, spawns the benchmark process, waits for completion, records stop timestamp, disables counters, reads counter values and computes energy by integrating PMIC samples between start and stop.
-    \item Reports per-metric statistics (mean, median, stddev, min, max, outlier count) across all iterations.
-\end{enumerate}
+\textbf{PMU subsystem.} turd opens ARM PMU counters via the \texttt{perf\_event\_open} system call in system-wide mode (\texttt{pid=-1, cpu=0}), with the benchmark process pinned to CPU~0 via \texttt{taskset}. Each counter is an independent file descriptor (no grouping constraint), allowing more events than physical hardware counter registers via kernel time-multiplexing. Table~\ref{tab:pmu_events} lists the 15 events measured per iteration.
 
-\subsection{PMIC Energy Measurement}
-
-The RPi~5 PMIC (RK806) exposes per-rail current and voltage through the VideoCore firmware mailbox. turd opens \texttt{/dev/vcio\_gencmd} (accessible to the \texttt{video} group, no root required) and issues a single ioctl per reading:
-
-\begin{itemize}
-    \item Mailbox buffer: 4124 bytes, tag \texttt{0x00030080} (\texttt{GET\_GENCMD\_RESULT}), command string \texttt{``pmic\_read\_adc''}.
-    \item Response: text with per-rail current (A) and voltage (V). turd parses VDD\_CORE values and computes instantaneous power.
-    \item Overhead: ${\sim}$0.1~ms per reading (ioctl latency), negligible for 10~ms sampling interval.
-\end{itemize}
-
-We validated PMIC readings against \texttt{vcgencmd}: idle power 0.70--0.76~W (consistent), and energy scales linearly with duration (\texttt{sleep~2}: 1.53~J; \texttt{sleep~5}: 3.31~J).
-
-\subsection{PMU Counter Selection}
-
-turd measures 15 events per iteration:
-
-\begin{table}[h]
+\begin{table}[t]
     \centering
-    \caption{PMU events measured by turd}
+    \caption{PMU events measured by turd per benchmark iteration}
     \label{tab:pmu_events}
     \scriptsize
     \begin{tabular}{lll}
         \toprule
-        \textbf{Category} & \textbf{Event} & \textbf{Answers} \\
+        \textbf{Category} & \textbf{Event} & \textbf{What it reveals} \\
         \midrule
-        Compute & cpu\_cycles, instructions & IPC, throughput \\
+        Compute & cpu\_cycles, instructions & Throughput, IPC \\
         L1 cache & L1D loads, L1D misses & Working set fit \\
-        LLC & LLC loads, LLC misses & DRAM traffic \\
+        Last-level & LLC loads, LLC misses & DRAM traffic volume \\
         TLB & dTLB loads, dTLB misses & Page table pressure \\
-        Pipeline & stalled frontend/backend & Bottleneck type \\
-        Branch & branch misses & Control flow cost \\
-        OS & page faults & I/O overhead \\
-        Energy & VDD\_CORE (PMIC) & Total energy \\
+        Pipeline & stalled frontend, stalled backend & Bottleneck type \\
+        Branch & branch misses & Control flow overhead \\
+        OS & page faults & I/O and mmap overhead \\
+        Energy & VDD\_CORE current $\times$ voltage & Core rail energy \\
         \bottomrule
     \end{tabular}
 \end{table}
 
+Before each iteration, turd resets and enables all counters via \texttt{ioctl(PERF\_EVENT\_IOC\_RESET)} and \texttt{ioctl(PERF\_EVENT\_IOC\_ENABLE)}. After the benchmark process exits, turd disables counters and reads accumulated values.
+
+\textbf{PMIC subsystem.} The Raspberry Pi~5's power management IC (RK806) exposes per-rail current and voltage through the VideoCore firmware mailbox. turd opens \texttt{/dev/vcio\_gencmd} (accessible to the \texttt{video} group without root) and issues a single ioctl per reading: a 4124-byte mailbox buffer with tag \texttt{GET\_GENCMD\_RESULT} (0x00030080) and command string \texttt{``pmic\_read\_adc''}. The firmware returns per-rail current (A) and voltage (V) as text, from which turd parses VDD\_CORE values and computes instantaneous power $P = I \times V$.
+
+A background thread samples the PMIC at 100~Hz (10~ms interval, ${\sim}$0.1~ms ioctl latency per sample) and stores timestamped readings in an 8192-entry atomic ring buffer. When a measurement window is defined by \texttt{start()} and \texttt{stop()} calls, \texttt{read()} integrates power over the window via the trapezoidal rule:
+
+$$ E = \sum_{i=1}^{n-1} \frac{P_i + P_{i+1}}{2} \cdot (t_{i+1} - t_i) $$
+
+We validated PMIC readings against \texttt{vcgencmd pmic\_read\_adc}: idle power 0.70--0.76~W (consistent with 0.85~A $\times$ 0.72~V at idle), and energy scales linearly with workload duration (\texttt{sleep~2}: 1.53~J; \texttt{sleep~5}: 3.31~J; ratio 2.16$\times$ for 2.5$\times$ duration, reflecting constant idle power).
+
+\subsection{Experimental Platform}
+
+All experiments run on a Raspberry Pi~5 (4~GB LPDDR4X) with a Broadcom BCM2712 SoC containing four ARM Cortex-A76 cores. Each core has 64~KB L1D cache (4-way, 64-byte lines), 512~KB L2 cache, sharing a 2~MB L3 cache. Memory bandwidth is 17~GB/s~\cite{islam2025}. The CPU frequency governor is set to \texttt{performance} and pinned to the target frequency via \texttt{scaling\_\{min,max\}\_freq}. The benchmark process is pinned to CPU~0; \texttt{perf\_event\_paranoid} is set to 0 for system-wide PMU access. The inference engine is \texttt{llama.cpp} (commit b12759) with the \texttt{ggml} tensor library. The model is Llama~3.2~1B Instruct~\cite{llamacpp} in four quantization levels: Q3\_K\_L (699~MB), Q4\_K\_M (771~MB), Q6\_K (975~MB), and Q8\_0 (1.3~GB).
+
+\subsection{Differential Measurement Method}
+
+LLM inference consists of model loading, prompt processing (prefill), and autoregressive token generation (decode). To isolate decode-only per-token cost, we use differential measurement:
+
+$$ \text{metric}_{\text{per-token}} = \frac{\text{metric}_{n=80} - \text{metric}_{n=16}}{80 - 16} $$
+
+This eliminates model loading (identical for both runs), prompt processing (same prompt), and process startup overhead. The resulting metrics reflect pure decode cost per token. Each configuration runs 3--5 times with \texttt{perf stat -r}; we report the mean and standard error.
+
+\subsection{Experiment Design}
+
+We conduct four experiments, each building on the previous:
+
+\begin{enumerate}
+    \item \textbf{Quantization sweep:} 4 quantization levels $\times$ 2 token counts (16, 80) at 2.4~GHz, single thread. Per-token decode metrics via differential method.
+    \item \textbf{Per-function attribution:} \texttt{perf record -e cache-misses} on Q4\_K\_M and Q8\_0 to identify which \texttt{ggml} kernels cause cache misses.
+    \item \textbf{DVFS sweep:} Q4\_K\_M and Q8\_0 at 4 frequencies (1.5, 1.8, 2.1, 2.4~GHz), single thread, with PMIC energy readings.
+    \item \textbf{Thread $\times$ DVFS matrix:} Q4\_K\_M and Q8\_0 $\times$ 3 thread counts (1, 2, 4) $\times$ 2 frequencies (1.5, 2.4~GHz).
+\end{enumerate}
+
 
 %% ====================================================================
-\section{Experimental Setup}
-\label{sec:setup}
-
-\begin{itemize}
-    \item \textbf{Platform:} Raspberry Pi~5 (4~GB), Cortex-A76, kernel 6.18.60
-    \item \textbf{Inference:} \texttt{llama.cpp} (commit b12759), pinned to CPU~0 via \texttt{taskset}
-    \item \textbf{Model:} Llama~3.2~1B Instruct in Q3\_K\_L (699~MB), Q4\_K\_M (771~MB), Q6\_K (975~MB), Q8\_0 (1.3~GB)
-    \item \textbf{Prompt:} ``What is the answer to life the universe and everything?''
-    \item \textbf{Methodology:} Per-token decode cost isolated via differential measurement: $(n_{80} - n_{16}) / 64$
-    \item \textbf{Configurations:} Threads $\in \{1, 2, 4\}$, frequencies $\in \{1.5, 1.8, 2.1, 2.4\}$~GHz
-    \item \textbf{Runs:} 3--5 measurement runs after warmup, \texttt{perf\_event\_paranoid}=0
-\end{itemize}
-
-
-%% ====================================================================
-\section{Results}
+\section{Results and Discussion}
 \label{sec:results}
 
-\subsection{Quantization Analysis}
+\subsection{The Quantization-Energy Puzzle}
 
-Table~\ref{tab:per_token} presents per-token decode metrics measured with turd using the differential method at 2.4~GHz, single thread.
+Table~\ref{tab:per_token} presents per-token decode metrics computed via differential measurement. The data reveals two competing mechanisms:
 
 \begin{table}[t]
     \centering
-    \caption{Per-token decode cost (differential: n80$-$n16, /64 tokens)}
+    \caption{Per-token decode cost (differential: $(n_{80}-n_{16})/64$)}
     \label{tab:per_token}
     \small
     \begin{tabular}{lrrrr}
         \toprule
         \textbf{Metric} & \textbf{Q3\_K\_L} & \textbf{Q4\_K\_M} & \textbf{Q6\_K} & \textbf{Q8\_0} \\
         \midrule
-        Instructions/tok (M) & 1,203 & 919   & 1,314 & 280   \\
-        L1D misses/tok (M)   & 2.5   & 2.8   & 6.5   & 18.8  \\
-        LLC misses/tok (M)   & 11.5  & 12.6  & 16.0  & 20.6  \\
-        IPC                  & 2.66  & 2.81  & 2.79  & 1.09  \\
-        Backend stalls (\%)  & 19.2  & 19.9  & 13.9  & 64.5  \\
-        L1D miss rate (\%)   & 0.69  & 0.85  & 1.32  & 14.69 \\
-        ms/tok               & 149   & 134   & 212   & 117   \\
+        Instructions/tok (M) & 1,203 & 919 & 1,314 & 280 \\
+        L1D misses/tok (M) & 2.5 & 2.8 & 6.5 & 18.8 \\
+        LLC misses/tok (M) & 11.5 & 12.6 & 16.0 & 20.6 \\
+        IPC & 2.66 & 2.81 & 2.79 & 1.09 \\
+        Backend stalls (\%) & 19.2 & 19.9 & 13.9 & 64.5 \\
+        L1D miss rate (\%) & 0.69 & 0.85 & 1.32 & 14.69 \\
+        dTLB misses/tok (K) & 53 & 63 & 75 & 87 \\
+        ms/tok & 149 & 134 & 212 & 117 \\
         \bottomrule
     \end{tabular}
 \end{table}
@@ -169,26 +173,32 @@ Table~\ref{tab:per_token} presents per-token decode metrics measured with turd u
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{fig1_quant_ipc.pdf}
-    \caption{Per-token decode IPC and backend stall percentage across quantization levels. The cache-capacity cliff at Q8\_0 is visible: IPC drops from ${\sim}$2.8 to 1.09 while backend stalls jump from ${\sim}$20\% to 64.5\%.}
+    \caption{Per-token decode IPC and backend stall percentage. The cache-capacity cliff at Q8\_0 is visible: IPC drops from ${\sim}$2.8 to 1.09 while backend stalls jump from ${\sim}$20\% to 64.5\%.}
     \label{fig:quant_ipc}
 \end{figure}
 
-\textbf{Two competing mechanisms.} Smaller quantization reduces data volume (fewer cache misses) but increases dequantization complexity (more instructions). Q3\_K\_L executes 1,203M instructions/token versus Q8\_0's 280M --- 4.3$\times$ more. Q4\_K\_M achieves the best balance: moderate cache misses (2.8M L1D/tok) and moderate instructions (919M/tok), yielding the highest IPC (2.81). This explains Husom et al.'s finding~\cite{husom2025} that Q3 is not always more efficient than Q4.
+\textbf{Mechanism 1: Data volume $\rightarrow$ cache misses.} Smaller quantized weights mean fewer bytes streamed per matrix-vector product. LLC misses per token increase monotonically from Q3 (11.5M) to Q8 (20.6M).
 
-\textbf{Cache-capacity cliff.} Between Q6\_K and Q8\_0, IPC drops from 2.79 to 1.09, backend stalls jump from 13.9\% to 64.5\%, and L1D miss rate increases 11$\times$ (1.32\% to 14.69\%). The 1.3~GB Q8\_0 model overwhelms the cache hierarchy.
+\textbf{Mechanism 2: Dequantization complexity $\rightarrow$ instructions.} Lower-bit formats require more ALU work to unpack values. Q3\_K\_L executes 1,203M instructions per token versus Q8\_0's 280M---a 4.3$\times$ difference.
 
-\textbf{Per-function attribution.} turd's PMU data combined with \texttt{perf record} reveals that 90.6\% of Q8\_0's cache misses originate from a single GEMV kernel (\texttt{ggml\_gemv\_q8\_0\_4x4\_q8\_0}), and 56.9\% of Q4\_K\_M's misses from \texttt{ggml\_gemv\_q6\_K\_8x4\_q8\_K}. These are the quantized matrix-vector product kernels that stream repacked weight blocks during autoregressive decoding.
+Q4\_K\_M achieves the best balance: moderate cache misses (2.8M L1D/tok) and moderate instructions (919M/tok), yielding the highest IPC (2.81) and fastest decode (134~ms/tok). This explains the finding by Husom et al.~\cite{husom2025} that Q3 is not always more efficient than Q4: the 31\% instruction overhead of Q3 (1,203M vs.\ 919M) outweighs its 11\% cache miss advantage (11.5M vs.\ 12.6M LLC misses).
+
+\textbf{The cache-capacity cliff.} Between Q6\_K and Q8\_0, a regime change occurs (Figure~\ref{fig:quant_ipc}): IPC drops from 2.79 to 1.09, backend stalls jump from 13.9\% to 64.5\%, and L1D miss rate increases 11$\times$ (1.32\% to 14.69\%). Despite 4.7$\times$ fewer instructions, Q8\_0 is only 1.8$\times$ faster per token because each instruction takes much longer due to memory stalls. The 1.3~GB Q8\_0 model overwhelms the cache hierarchy.
+
+\subsection{Per-Function Cache-Miss Attribution}
 
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{fig4_cache_attribution.pdf}
-    \caption{Per-function cache-miss attribution for Q4\_K\_M. Two GEMV kernels account for 70.5\% of all cache misses. The Q6\_K kernel causes 4$\times$ more misses than Q4\_K per layer due to larger block size (1680 vs.\ 1152 bytes).}
+    \caption{Cache-miss attribution for Q4\_K\_M. Two GEMV kernels account for 70.5\% of all cache misses. The Q6\_K kernel causes 4$\times$ more misses than Q4\_K per layer due to its larger block size (1680 vs.\ 1152 bytes).}
     \label{fig:cache_attribution}
 \end{figure}
 
-\subsection{Thread Scaling}
+Profiling with \texttt{perf record} reveals extreme concentration (Figure~\ref{fig:cache_attribution}): 90.6\% of Q8\_0's cache misses originate from a single function (\texttt{ggml\_gemv\_q8\_0\_4x4\_q8\_0}), and 70.5\% of Q4\_K\_M's misses from two GEMV kernels. These are the quantized matrix-vector product functions that stream repacked weight blocks sequentially during autoregressive decoding. The Q6\_K kernel causes 4$\times$ more misses per layer than Q4\_K despite being used in fewer layers, because its block size (1680~bytes) is 46\% larger than Q4\_K's (1152~bytes).
 
-Table~\ref{tab:threads} shows how thread count affects efficiency for the compute-bound (Q4\_K\_M) and memory-bound (Q8\_0) cases, measured with turd at 2.4~GHz.
+We verified that \texttt{ggml}'s data layout is already cache-optimal for this sequential streaming pattern. The weight blocks are pre-repacked into an 8-row interleaved format at model load time, and the GEMV inner loop accesses them sequentially. The Cortex-A76 hardware prefetcher handles this access pattern efficiently---three DOD-inspired kernel modifications (software prefetch, huge pages, struct field reordering) all degraded performance, confirming the hardware prefetcher outperforms software hints for this workload.
+
+\subsection{Thread Scaling: A Data-Partitioning Problem}
 
 \begin{table}[t]
     \centering
@@ -210,26 +220,24 @@ Table~\ref{tab:threads} shows how thread count affects efficiency for the comput
     \end{tabular}
 \end{table}
 
-\textbf{Q4\_K\_M:} 2 threads is optimal --- same IPC as 1 thread (2.15 vs 2.16) but 14\% faster. 4 threads degrades IPC to 1.80 and increases stalls to 43.8\% as cores compete for memory bandwidth.
-
-\textbf{Q8\_0:} Additional threads are counterproductive. IPC collapses from 1.26 (1t) to 0.71 (4t), backend stalls rise from 55.7\% to 74.3\%, and total cycles more than double (39.6B to 82.7B). Wall time barely improves (37.8s to 40.2s). The shared 17~GB/s LPDDR4X bandwidth cannot serve four cores simultaneously streaming through a 1.3~GB weight matrix.
-
-This is a \emph{data-partitioning anti-pattern}: splitting a bandwidth-bound workload across more cores increases power without improving throughput.
-
 \begin{figure*}[t]
     \centering
     \includegraphics[width=\textwidth]{fig3_thread_scaling.pdf}
-    \caption{Thread scaling at 1.5 and 2.4~GHz. (a)~IPC collapses from 1.49 to 0.71 for Q8\_0 as threads increase --- each added core competes for shared memory bandwidth. (b)~Backend stalls rise from 47\% to 74\% for Q8\_0 at 4 threads. Solid lines: 1.5~GHz; dashed: 2.4~GHz.}
+    \caption{Thread scaling at 1.5 and 2.4~GHz. (a)~Q8\_0's IPC collapses from 1.49 to 0.71 as threads increase. (b)~Backend stalls rise from 47\% to 74\% for Q8\_0 with 4 threads. Solid lines: 1.5~GHz; dashed: 2.4~GHz.}
     \label{fig:thread_scaling}
 \end{figure*}
 
-\subsection{DVFS Optimization}
+Table~\ref{tab:threads} and Figure~\ref{fig:thread_scaling} show the effect of thread count on inference efficiency.
 
-Table~\ref{tab:dvfs} presents turd measurements across four CPU frequencies.
+For \textbf{Q4\_K\_M} (compute-bound), 2 threads is optimal: same IPC as 1 thread (2.15 vs.\ 2.16) but 14\% faster. At 4 threads, IPC drops to 1.80 and stalls jump to 43.8\% as the four cores begin to saturate the shared 17~GB/s memory bandwidth. Cache misses increase 26\% (316M to 399M) and total cycles increase 31\% (43.1B to 56.7B).
+
+For \textbf{Q8\_0} (memory-bound), additional threads are counterproductive. IPC collapses from 1.26 (1t) to 0.71 (4t)---below one instruction per cycle. Backend stalls rise from 55.7\% to 74.3\%. Wall time barely improves (37.8s to 40.2s) while total cycles more than double (39.6B to 82.7B). This is a \emph{data-partitioning anti-pattern}: splitting a bandwidth-bound workload across more cores increases power consumption without improving throughput, because all cores compete for the same memory bus.
+
+\subsection{PMU-Guided DVFS}
 
 \begin{table}[t]
     \centering
-    \caption{DVFS sweep (single thread)}
+    \caption{DVFS sweep (single thread, PMIC energy)}
     \label{tab:dvfs}
     \small
     \begin{tabular}{llrrrrr}
@@ -253,17 +261,19 @@ Table~\ref{tab:dvfs} presents turd measurements across four CPU frequencies.
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{fig2_dvfs_energy.pdf}
-    \caption{Energy vs.\ CPU frequency. Both quantization levels show monotonically increasing energy with frequency. The gap widens at higher frequencies as power scales with $V^2 f$ while throughput gains diminish.}
+    \caption{Energy vs.\ CPU frequency. Both quantization levels show monotonically increasing energy with frequency. At 1.5~GHz, Q4\_K\_M saves 46\% and Q8\_0 saves 41\% compared to 2.4~GHz.}
     \label{fig:dvfs_energy}
 \end{figure}
 
-\textbf{1.5~GHz saves 41--46\% energy.} Power drops 58--60\% while time increases only 17--27\%. IPC \emph{increases} at lower frequency (Q4\_K\_M: 2.23$\to$2.45) because the memory subsystem has more time to deliver data between instructions. Cache misses are frequency-independent (${\sim}$316M for Q4\_K\_M, ${\sim}$1,340M for Q8\_0 at all frequencies).
+Table~\ref{tab:dvfs} and Figure~\ref{fig:dvfs_energy} present the DVFS sweep results.
 
-\textbf{Q8\_0 throughput barely changes at high frequencies.} Between 2.1 and 2.4~GHz, Q8\_0 wall time decreases by only 1.9\% (37.8s to 37.1s) but power increases 25\%. The CPU is memory-stalled and the extra frequency does nothing for throughput.
+\textbf{1.5~GHz saves 41--46\% energy} across both workloads. VDD\_CORE power drops 58--60\% (from 1.46--1.55~W to 0.62--0.78~W) while time increases only 17--27\%. The energy reduction exceeds the time increase because power scales with $V^2 f$ while throughput scales sub-linearly with frequency for memory-bound workloads.
 
-\subsection{Combined Thread $\times$ DVFS Optimization}
+\textbf{IPC increases at lower frequency.} Q4\_K\_M's IPC rises from 2.23 (2.4~GHz) to 2.45 (1.5~GHz), and backend stalls decrease from 30.3\% to 23.0\%. At lower frequency, the memory subsystem has more time to deliver data between instructions, reducing pipeline stalls. The CPU works \emph{more efficiently} per cycle at lower frequency.
 
-Table~\ref{tab:combined} presents the energy-optimal configurations identified by turd.
+\textbf{Cache misses are frequency-independent.} Q8\_0 shows ${\sim}$1,340M cache misses at all four frequencies. The memory access pattern is determined by the data layout (quantization format and block structure), not the CPU speed. Only the \emph{power cost per access} changes with frequency.
+
+\subsection{Combined Thread $\times$ DVFS Matrix}
 
 \begin{table*}[t]
     \centering
@@ -291,68 +301,30 @@ Table~\ref{tab:combined} presents the energy-optimal configurations identified b
     \end{tabular}
 \end{table*}
 
-For Q4\_K\_M, the energy-optimal configuration (2t @ 1.5~GHz) is only 13\% slower than the throughput-optimal (4t @ 2.4~GHz) but uses 28\% fewer total cycles. For Q8\_0, the energy-optimal (1t @ 1.5~GHz) is 8\% slower but uses \textbf{59\% fewer cycles} --- the 4-thread configuration wastes cycles on memory stalls.
+Table~\ref{tab:combined} presents the complete 12-point configuration matrix. The energy-optimal configuration depends on the quantization format's memory-boundedness:
 
+\textbf{Q4\_K\_M} (compute-bound, ${\sim}$20\% stalls at decode): 1t @ 1.5~GHz minimizes total cycles (39.7B). Adding a second thread at 1.5~GHz (2t @ 1.5G) provides 25\% faster wall time (28.9s vs.\ 38.6s) with only 2\% more cycles (40.6B), making it the best throughput-per-energy configuration.
 
-%% ====================================================================
-\section{Discussion}
-\label{sec:discussion}
+\textbf{Q8\_0} (memory-bound, ${\sim}$65\% stalls): 1t @ 1.5~GHz is strictly optimal. Additional threads increase total cycles without improving wall time (43.6s for 1t vs.\ 41.8s for 4t, but 33.9B vs.\ 82.7B cycles). The 4-thread configuration at 2.4~GHz consumes 2.4$\times$ more cycles than 1t @ 1.5~GHz for only 8\% faster completion.
 
-\subsection{Why PMU Counters Matter}
-
-External power meters measure \emph{how much} energy inference consumes. turd's PMU counters explain \emph{why}. The IPC and backend stall metrics directly predict the energy-optimal thread count and frequency:
+\textbf{PMU-guided selection policy.} Backend stall percentage, measurable via a 16-token calibration run with turd, predicts the optimal configuration:
 
 \begin{itemize}
-    \item Stalls $>$ 50\%: use 1 thread at minimum frequency (memory-bound)
-    \item Stalls 25--50\%: use 2 threads at minimum frequency (balanced)
-    \item Stalls $<$ 25\%: use more threads, higher frequency tolerable (compute-bound)
+    \item Stalls $>$ 50\%: 1 thread, minimum frequency (memory-bound)
+    \item Stalls 25--50\%: 1--2 threads, minimum frequency (balanced)
+    \item Stalls $<$ 25\%: 2 threads, frequency determined by latency requirement
 \end{itemize}
-
-This policy can be automated as a calibration step: run 16 tokens with turd, measure backend stall percentage, configure accordingly.
-
-\subsection{Data Layout Determines Execution Regime}
-
-From a Data-Oriented Design perspective~\cite{acton2014, fabian2018}, quantization format is a data-layout decision. Our analysis confirms that \texttt{ggml}'s existing block-interleaved layout is already cache-optimal for sequential weight streaming on Cortex-A76 --- three DOD-inspired kernel modifications (software prefetch, huge pages, struct field reordering) all degraded performance, confirming the hardware prefetcher handles the access pattern better than software hints. The remaining optimization lever is at the system level: matching compute rate and parallelism to the data supply rate, guided by PMU counters.
-
-\subsection{Relationship to Hardware Approaches}
-
-Carro et al.\ demonstrated across multiple studies that data movement dominates neural network energy~\cite{alves2022vima, delima2024, demoura2019, cordeiro2022}. Our DVFS result confirms this at the system level: when data movement is the bottleneck (64.5\% backend stalls for Q8\_0), reducing computational speed saves energy. SoMMA~\cite{jost2020} reduces energy through compiler-managed memory placement; our approach achieves analogous savings through PMU-guided frequency and thread selection.
-
-\subsection{Limitations}
-
-\begin{itemize}
-    \item \textbf{Single model.} Larger models will be memory-bound at all quantization levels.
-    \item \textbf{Board-level energy.} PMIC measures VDD\_CORE, not per-process energy.
-    \item \textbf{Model loading included in DVFS/thread sweeps.} Differential method applied only to quantization analysis.
-    \item \textbf{Single platform.} Optimal configurations depend on Cortex-A76 cache geometry and LPDDR4X bandwidth.
-\end{itemize}
-
-
-%% ====================================================================
-\section{Related Work}
-\label{sec:related}
-
-\paragraph{LLM Energy on Embedded}
-Islam et al.~\cite{islam2025} benchmarked SLMs on RPi~5 with Otii Ace Pro (100~Hz). Husom et al.~\cite{husom2025} evaluated 28 quantized LLMs on RPi~4 with Joulescope (2~MHz). Alvarez et al.~\cite{alvarez2025} derived scaling laws on RPi~5. Reckers et al.~\cite{reckers2026} measured LLM energy across GPUs. All use external power meters without PMU analysis. turd provides the missing explanatory layer with no external instrumentation.
-
-\paragraph{Instruction-Level Optimization}
-Chen et al.~\cite{chen2024} optimized \texttt{ggml} for ARMv9 via NEON intrinsics (24$\times$ speedup) --- entirely at the instruction level, orthogonal to our system-level analysis.
-
-\paragraph{Convolution Energy on ARM}
-Dolz et al.~\cite{dolz2023} showed that power-capped ARM modes achieve 67\% better images/Joule at 40\% less throughput for CNNs. Our work extends this finding to LLMs with PMU-guided configuration.
-
-\paragraph{Hardware NDP}
-VIMA~\cite{alves2022vima} achieves 93\% energy reduction via near-data processing. The CAM-only compiler~\cite{delima2024} reduces communication energy from 41\% to 3\%. De Moura et al.~\cite{demoura2019} demonstrated CNN memoization reducing DRAM transfers. These demonstrate the data-movement principle turd confirms at the system level.
-
-\paragraph{Energy Measurement Tools}
-At datacenter scale, Jegham et al.~\cite{jegham2025} benchmarked 30 LLMs. Niu et al.~\cite{tokenpowerbench} introduced TokenPowerBench with phase-aware measurement. Neither targets embedded ARM or integrates PMU counters with energy data.
 
 
 %% ====================================================================
 \section{Conclusion}
 \label{sec:conclusion}
 
-turd bridges the gap between energy measurement and microarchitectural understanding for embedded LLM inference. By integrating ARM PMU counters with direct RPi~5 PMIC readings, turd reveals that quantization format determines the execution regime (compute-bound vs.\ memory-bound), that thread scaling can be counterproductive for bandwidth-bound workloads, and that DVFS guided by backend stall percentage saves 41--46\% energy. These insights are invisible to external power meters and require the correlated performance-energy data that turd provides.
+External power meters reveal \emph{how much} energy LLM inference consumes. turd reveals \emph{why}. By integrating ARM PMU counters with direct RPi~5 PMIC readings, turd makes visible the microarchitectural regime---compute-bound or memory-bound---that determines the energy-optimal system configuration.
+
+Our analysis shows that quantization format is a data-layout decision with cascading consequences: it determines data volume and dequantization cost, which together determine IPC and backend stall percentage, which determine whether adding threads helps or hurts, and whether higher CPU frequency improves throughput or wastes power. This chain---\emph{data layout $\rightarrow$ cache behavior $\rightarrow$ execution regime $\rightarrow$ optimal configuration}---is the same principle that drives hardware near-data processing~\cite{alves2022vima, delima2024}: matching compute rate to data supply rate.
+
+The practical outcome is a PMU-guided configuration strategy that reduces inference energy by 41--46\% with zero changes to the inference engine. A 16-token calibration run with turd measures backend stall percentage; the result determines thread count and CPU frequency. For Llama~3.2~1B on RPi~5: Q4\_K\_M with 2 threads at 1.5~GHz for throughput-efficient operation, Q8\_0 with 1 thread at 1.5~GHz for energy-minimal operation.
 
 turd is open source and available at \url{https://sr.ht/~phugen/turd/}.
 
