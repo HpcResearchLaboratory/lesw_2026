@@ -1,107 +1,102 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LLAMA_CLI="./vendor/llama.cpp/build/bin/llama-cli"
-MODEL_DIR="${HOME}/models"
-OUTPUT_DIR="${1:-results/$(date +%Y%m%d_%H%M%S)}"
-
+LLAMA_CLI="${LLAMA_CLI:-./vendor/llama.cpp/build/bin/llama-cli}"
+MODEL_DIR="${MODEL_DIR:-${HOME}/models}"
+OUT="${1:-results}"
+RUNS="${RUNS:-3}"
+TEMP_MAX="${TEMP_MAX:-65}"
 PROMPT="What is the answer to life the universe and everything?"
-N_SHORT=16
-N_LONG=80
-N_RUNS=5
+QUANTS=(q3_k_l q4_k_m q6_k q8_0)
+THREADED=(q4_k_m q8_0)
+FREQS=(1500000 1800000 2100000 2400000)
+TOKENS=(16 80)
+EVENTS="cpu-cycles,instructions,stalled-cycles-frontend,stalled-cycles-backend"
+EVENTS+=",L1-dcache-load-misses,LLC-load-misses,task-clock"
+CPUFREQ=/sys/devices/system/cpu/cpu0/cpufreq
 
-MODELS=(
-    "q3_k_l:llama-3.2-1b-instruct-q3_k_l.gguf"
-    "q4_k_m:llama-3.2-1b-instruct-q4_k_m.gguf"
-    "q6_k:llama-3.2-1b-instruct-q6_k.gguf"
-    "q8_0:llama-3.2-1b-instruct-q8_0.gguf"
-)
+llama() {
+    CMD=("${LLAMA_CLI}" -m "${MODEL_DIR}/llama-3.2-1b-instruct-$1.gguf" -p "${PROMPT}"
+        -n "$3" -t "$2" -c 512 -s 42 --ignore-eos --no-display-prompt --single-turn)
+}
 
-PERF_EVENTS="cpu-cycles,instructions"
-PERF_EVENTS+=",L1-dcache-loads,L1-dcache-load-misses"
-PERF_EVENTS+=",LLC-loads,LLC-load-misses"
-PERF_EVENTS+=",dTLB-loads,dTLB-load-misses"
-PERF_EVENTS+=",stalled-cycles-frontend,stalled-cycles-backend"
-PERF_EVENTS+=",branch-misses,page-faults"
+temp() { vcgencmd measure_temp | grep -o '[0-9.]*'; }
 
-mkdir -p "${OUTPUT_DIR}"
+setfreq() {
+    echo 1500000 > "${CPUFREQ}/scaling_min_freq"
+    echo "$1" > "${CPUFREQ}/scaling_max_freq"
+    echo "$1" > "${CPUFREQ}/scaling_min_freq"
+}
 
-{
+cool() {
+    setfreq 1500000
+    while (( $(temp | cut -d. -f1) > TEMP_MAX )); do sleep 2; done
+}
+
+measure() {
+    local quant=$1 threads=$2 freq=$3 tokens=$4 run=$5
+    local tag="${quant}_t${threads}_$((freq / 1000))_n${tokens}_r${run}"
+    [[ -s "${OUT}/runs/${tag}.energy" ]] && return
+    cool
+    setfreq "${freq}"
+    sleep 1
+    local before
+    before=$(temp)
+    rm -f "${OUT}/runs/${tag}.energy"
+    llama "${quant}" "${threads}" "${tokens}"
+    python3 bench/energy.py -o "${OUT}/runs/${tag}.energy" -- \
+        taskset -c "0-$((threads - 1))" perf stat -x, -o "${OUT}/runs/${tag}.perf" -e "${EVENTS}" -- \
+        "${CMD[@]}" > /dev/null 2>&1
+    echo "${tag},${before},$(temp),$(vcgencmd get_throttled | cut -d= -f2)" >> "${OUT}/runs/thermal.csv"
+    echo "  ${tag}"
+}
+
+profile() {
+    local quant=$1 data="/tmp/$1.data"
+    [[ -s "${OUT}/profile/${quant}.txt" ]] && return
+    setfreq 2400000
+    llama "${quant}" 1 80
+    taskset -c 0 perf record -e cache-misses -o "${data}" -- "${CMD[@]}" > /dev/null 2>&1
+    perf report -i "${data}" --sort=symbol --stdio --no-children 2>/dev/null \
+        | awk '/^ +[0-9]/ && n++ < 20 { sub(/[ -]+$/, ""); print }' > "${OUT}/profile/${quant}.txt"
+}
+
+mkdir -p "${OUT}/runs" "${OUT}/profile"
+[[ -s "${OUT}/runs/thermal.csv" ]] || echo "tag,temp_before_c,temp_after_c,throttled" > "${OUT}/runs/thermal.csv"
+[[ -s "${OUT}/runs/env.txt" ]] || {
     echo "date: $(date -Iseconds)"
     echo "kernel: $(uname -r)"
+    echo "llama.cpp: $(git -C vendor/llama.cpp describe --always --dirty)"
     echo "cpu_part: $(grep 'CPU part' /proc/cpuinfo | head -1 | awk '{print $NF}')"
-    echo "cpu_freq_governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
-    echo "cpu_freq_khz: $(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_cur_freq)"
-    echo "perf_paranoid: $(cat /proc/sys/kernel/perf_event_paranoid)"
+    echo "governor: $(cat "${CPUFREQ}/scaling_governor")"
     echo "mem_total_kb: $(grep MemTotal /proc/meminfo | awk '{print $2}')"
-    echo "mem_available_kb: $(grep MemAvailable /proc/meminfo | awk '{print $2}')"
     echo "throttled: $(vcgencmd get_throttled | cut -d= -f2)"
-    echo "temp_c: $(vcgencmd measure_temp | grep -oP '[\d.]+')"
-    echo "n_short: ${N_SHORT}"
-    echo "n_long: ${N_LONG}"
-    echo "n_runs: ${N_RUNS}"
+    echo "runs: ${RUNS}"
+    echo "temp_max_c: ${TEMP_MAX}"
     echo "prompt: ${PROMPT}"
-} > "${OUTPUT_DIR}/env.txt"
+    llama QUANT THREADS TOKENS
+    echo "llama: ${CMD[*]}"
+    echo "events: ${EVENTS}"
+} > "${OUT}/runs/env.txt"
 
-echo "Environment saved"
-
-echo "Measuring idle power (10s)..."
-{
-    for _ in $(seq 1 5); do
-        sleep 2
-        vcgencmd pmic_read_adc | grep "VDD_CORE"
+for quant in "${QUANTS[@]}"; do
+    echo "${quant}"
+    llama "${quant}" 1 1
+    "${CMD[@]}" > /dev/null 2>&1
+    for run in $(seq 1 "${RUNS}"); do
+        for freq in "${FREQS[@]}"; do
+            for tokens in "${TOKENS[@]}"; do measure "${quant}" 1 "${freq}" "${tokens}" "${run}"; done
+        done
+        [[ " ${THREADED[*]} " == *" ${quant} "* ]] || continue
+        for threads in 2 4; do
+            for freq in "${FREQS[0]}" "${FREQS[-1]}"; do
+                for tokens in "${TOKENS[@]}"; do measure "${quant}" "${threads}" "${freq}" "${tokens}" "${run}"; done
+            done
+        done
     done
-} > "${OUTPUT_DIR}/idle_pmic.txt"
-
-for entry in "${MODELS[@]}"; do
-    name="${entry%%:*}"
-    file="${entry##*:}"
-    model_path="${MODEL_DIR}/${file}"
-    [ ! -f "${model_path}" ] && { echo "SKIP: ${file}"; continue; }
-
-    for ntokens in "${N_SHORT}" "${N_LONG}"; do
-        tag="${name}_n${ntokens}"
-        echo "Running: ${tag} (${N_RUNS} runs)"
-
-        taskset -c 0 perf stat -r "${N_RUNS}" \
-            -e "${PERF_EVENTS}" \
-            -- "${LLAMA_CLI}" -m "${model_path}" \
-            -p "${PROMPT}" -n "${ntokens}" \
-            -t 1 --no-display-prompt --single-turn \
-            > /dev/null 2> "${OUTPUT_DIR}/perf_${tag}.txt"
-
-        pmic_before=$(vcgencmd pmic_read_adc | grep "VDD_CORE")
-        taskset -c 0 "${LLAMA_CLI}" -m "${model_path}" \
-            -p "${PROMPT}" -n "${ntokens}" \
-            -t 1 --no-display-prompt --single-turn \
-            > /dev/null 2>&1
-        pmic_after=$(vcgencmd pmic_read_adc | grep "VDD_CORE")
-        {
-            echo "before: ${pmic_before}"
-            echo "after: ${pmic_after}"
-        } > "${OUTPUT_DIR}/pmic_${tag}.txt"
-
-        echo "  ${tag} done"
-    done
+    profile "${quant}"
 done
 
-echo "Recording per-function cache misses (Q4_K_M)..."
-taskset -c 0 perf record -e cache-misses \
-    -o "${OUTPUT_DIR}/perf_record_q4km.data" \
-    -- "${LLAMA_CLI}" -m "${MODEL_DIR}/llama-3.2-1b-instruct-q4_k_m.gguf" \
-    -p "${PROMPT}" -n "${N_LONG}" -t 1 --no-display-prompt --single-turn \
-    > /dev/null 2>&1
-
-perf report -i "${OUTPUT_DIR}/perf_record_q4km.data" \
-    --sort=symbol --stdio --no-children 2>/dev/null \
-    | grep -E "^\s+[0-9]" | head -20 \
-    > "${OUTPUT_DIR}/perf_record_q4km.txt"
-
-{
-    echo "throttled_after: $(vcgencmd get_throttled | cut -d= -f2)"
-    echo "temp_after_c: $(vcgencmd measure_temp | grep -oP '[\d.]+')"
-} >> "${OUTPUT_DIR}/env.txt"
-
-echo ""
-echo "Done. Results: ${OUTPUT_DIR}/"
-ls "${OUTPUT_DIR}/"
+echo 1500000 > "${CPUFREQ}/scaling_min_freq"
+echo 2400000 > "${CPUFREQ}/scaling_max_freq"
+echo "Done: ${OUT}"
