@@ -1,208 +1,683 @@
 #!/usr/bin/env python3
-"""Generate all paper figures from raw perf data.
-Run from repo root: python3 doc/figures/generate.py
-"""
+"""Paper figures (PDF) and tables (LaTeX) from results/. Run: uv run generate.py"""
 
+import csv
 import re
-import os
+from functools import cache
+from pathlib import Path
+from statistics import mean, stdev
+
 import matplotlib
+
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import numpy as np
+from matplotlib.lines import Line2D
 
-RESULTS = os.path.join(os.path.dirname(__file__), '..', '..', 'results')
-OUTDIR = os.path.dirname(__file__)
+HERE = Path(__file__).resolve().parent
+RESULTS = HERE.parent.parent / 'results'
+
+QUANTS = ['q3_k_l', 'q4_k_m', 'q6_k', 'q8_0']
+PAIR = ['q4_k_m', 'q8_0']
+FREQS = [1500, 1800, 2100, 2400]
+THREADS = [1, 2, 4]
+SHORT, LONG = 16, 80
+LINE_BYTES = 64
+ISSUE_WIDTH = 4
+PEAK_BANDWIDTH = 4267e6 * 4
+BITS = {'Q3_K': 3, 'Q4_K': 4, 'Q5_K': 5, 'Q6_K': 6, 'Q8_0': 8}
+
+INK, MUTED, GRID, AXIS = '#191919', '#666666', '#e7e7e7', '#c2c2c2'
+COLOR = {'q4_k_m': '#257de0', 'q8_0': '#f47230', 'q3_k_l': '#00b894', 'q6_k': '#f2a600'}
+STALLED, ISSUING = '#f47230', '#257de0'
+RAMP = {3: '#84b9f3', 4: '#519ced', 5: '#257de0', 6: '#1b64be', 8: '#0f4a96'}
+LAYOUT = {
+    'Q3_K': [('plane', 32), ('codes', 64), ('scales', 12), ('scale', 2)],
+    'Q4_K': [('scale', 4), ('scales', 12), ('codes', 128)],
+    'Q5_K': [('scale', 4), ('scales', 12), ('plane', 32), ('codes', 128)],
+    'Q6_K': [('codes', 128), ('plane', 64), ('scales', 16), ('scale', 2)],
+    'Q8_0': [('scale', 2), ('codes', 32)] * 8,
+}
+PARTS = {'codes': ('#257de0', 'codes'), 'plane': ('#84b9f3', 'high-bit plane'),
+         'scales': ('#c2c2c2', 'sub-block scales'), 'scale': ('#191919', 'FP16 scale')}
+COLUMN = 3.5
+TEXT = 7.16
+CORE, DRAM, OTHER = '#1b64be', '#84b9f3', '#c2c2c2'
+MARKERS = {1: 'o', 2: 's', 4: '^'}
 
 plt.rcParams.update({
-    'font.size': 10,
-    'figure.figsize': (3.5, 2.5),
-    'figure.dpi': 300,
+    'font.family': 'STIXGeneral',
+    'mathtext.fontset': 'stix',
+    'font.size': 8,
+    'axes.titlesize': 8,
+    'axes.labelsize': 8,
+    'xtick.labelsize': 7.5,
+    'ytick.labelsize': 7.5,
+    'legend.fontsize': 7.5,
+    'legend.frameon': False,
+    'text.color': INK,
+    'axes.labelcolor': INK,
+    'axes.edgecolor': AXIS,
+    'axes.linewidth': 0.6,
+    'axes.spines.top': False,
+    'axes.spines.right': False,
+    'axes.grid': True,
+    'axes.axisbelow': True,
+    'grid.color': GRID,
+    'grid.linewidth': 0.5,
+    'xtick.color': MUTED,
+    'ytick.color': MUTED,
+    'xtick.major.width': 0.6,
+    'ytick.major.width': 0.6,
+    'lines.linewidth': 1.4,
+    'lines.markersize': 4.5,
     'savefig.bbox': 'tight',
-    'savefig.pad_inches': 0.05,
+    'savefig.pad_inches': 0.02,
 })
 
-def parse_perf(path):
+
+def label(q):
+    return q.upper()
+
+
+def tex(q):
+    return label(q).replace('_', r'\_')
+
+
+def sem(values):
+    return stdev(values) / len(values) ** 0.5 if len(values) > 1 else 0.0
+
+
+@cache
+def run(quant, threads, mhz, tokens, index):
+    stem = RESULTS / 'runs' / f'{quant}_t{threads}_{mhz}_n{tokens}_r{index}'
     d = {}
-    with open(path) as f:
-        for line in f:
-            m = re.match(r'\s+([\d,]+)\s+(\S+)', line)
-            if m:
-                d[m.group(2)] = int(m.group(1).replace(',', ''))
-            m2 = re.match(r'\s+([\d.]+)\s*\+\-\s*([\d.]+)\s+seconds', line)
-            if m2:
-                d['time_s'] = float(m2.group(1))
+    for line in stem.with_suffix('.perf').read_text().splitlines():
+        fields = line.split(',')
+        if not line.startswith('#') and len(fields) > 2 and fields[0] and fields[2]:
+            d[fields[2]] = float(fields[0])
+    with stem.with_suffix('.energy').open() as f:
+        energy = list(csv.DictReader(f))[-1]
+    d['seconds'] = (int(energy['end_ns']) - int(energy['start_ns'])) / 1e9
+    d['joules'] = float(energy['VDD_CORE_J'])
+    d['volts'] = float(energy['VDD_CORE_V'])
+    d['dram_joules'] = float(energy['DDR_VDD2_J']) + float(energy['DDR_VDDQ_J'])
+    d['total_joules'] = sum(float(v) for k, v in energy.items() if k.endswith('_J'))
+    d['other_joules'] = d['total_joules'] - d['joules'] - d['dram_joules']
+    d.update({f'rail:{k[:-2]}': float(v) for k, v in energy.items() if k.endswith('_J')})
+    d['samples'] = int(energy['samples'])
     return d
 
-def parse_pmic(path):
-    with open(path) as f:
-        text = f.read()
-    cs = [float(x) for x in re.findall(r'current.*?=([\d.]+)A', text)]
-    vs = [float(x) for x in re.findall(r'volt.*?=([\d.]+)V', text)]
-    if cs and vs:
-        return sum(cs)/len(cs), sum(vs)/len(vs)
-    return 0, 0
 
-# ============================================================
-# Figure 1: Per-token decode IPC and backend stalls by quantization
-# ============================================================
-def fig1_quant_ipc():
-    models = ['q3_k_l', 'q4_k_m', 'q6_k', 'q8_0']
-    labels = ['Q3_K_L', 'Q4_K_M', 'Q6_K', 'Q8_0']
-    ipcs, stalls = [], []
+@cache
+def runs(quant, threads, mhz, tokens):
+    out, index = [], 1
+    while (RESULTS / 'runs' / f'{quant}_t{threads}_{mhz}_n{tokens}_r{index}.energy').exists():
+        out.append(run(quant, threads, mhz, tokens, index))
+        index += 1
+    return out
 
-    for m in models:
-        n16 = parse_perf(f'{RESULTS}/baseline/perf_{m}_n16.txt')
-        n80 = parse_perf(f'{RESULTS}/baseline/perf_{m}_n80.txt')
-        dc = n80['cpu-cycles'] - n16['cpu-cycles']
-        di = n80['instructions'] - n16['instructions']
-        ds = n80['stalled-cycles-backend'] - n16['stalled-cycles-backend']
-        ipcs.append(di / dc)
-        stalls.append(ds / dc * 100)
 
-    fig, ax1 = plt.subplots()
-    x = np.arange(len(labels))
-    w = 0.35
+@cache
+def decode(quant, threads=1, mhz=2400):
+    short, long = runs(quant, threads, mhz, SHORT), runs(quant, threads, mhz, LONG)
+    n = LONG - SHORT
+    d = {}
+    for key in long[0]:
+        a, b = [r[key] for r in short], [r[key] for r in long]
+        d[key] = (mean(b) - mean(a)) / n
+        d[key + '_sem'] = (sem(a) ** 2 + sem(b) ** 2) ** 0.5 / n
+    d['volts'] = mean(r['volts'] for r in long)
+    d['ipc'] = d['instructions'] / d['cpu-cycles']
+    d['ghz'] = d['cpu-cycles'] / d['task-clock']
+    d['stall'] = d['stalled-cycles-backend'] / d['cpu-cycles']
+    d['dram_bytes'] = d['LLC-load-misses'] * LINE_BYTES
+    d['watts'] = d['joules'] / d['seconds']
+    return d
 
-    bars1 = ax1.bar(x - w/2, ipcs, w, label='IPC', color='#2196F3')
-    ax1.set_ylabel('IPC (decode)')
-    ax1.set_ylim(0, 3.5)
 
-    ax2 = ax1.twinx()
-    bars2 = ax2.bar(x + w/2, stalls, w, label='Backend stalls', color='#F44336', alpha=0.7)
-    ax2.set_ylabel('Backend stalls (%)')
-    ax2.set_ylim(0, 80)
+@cache
+def composition():
+    kinds = {q: {} for q in QUANTS}
+    params = {q: 0 for q in QUANTS}
+    with (RESULTS / 'models.csv').open() as f:
+        for row in csv.DictReader(f):
+            kinds[row['model']][row['type']] = kinds[row['model']].get(row['type'], 0) + int(row['bytes'])
+            params[row['model']] += int(row['params'])
+    return kinds, params
 
-    ax1.set_xticks(x)
-    ax1.set_xticklabels(labels)
-    ax1.set_xlabel('Quantization format')
 
-    lines = [bars1, bars2]
-    ax1.legend(lines, ['IPC', 'Backend stalls (%)'], loc='upper left', fontsize=8)
+def weights(q):
+    return sum(composition()[0][q].values())
 
-    plt.savefig(f'{OUTDIR}/fig1_quant_ipc.pdf')
-    plt.close()
-    print('  fig1_quant_ipc.pdf')
 
-# ============================================================
-# Figure 2: DVFS energy vs frequency
-# ============================================================
-def fig2_dvfs_energy():
-    freqs = [1.5, 1.8, 2.1, 2.4]
-    q4_energy, q8_energy = [], []
-    q4_time, q8_time = [], []
+def profile(q):
+    out = {}
+    for line in (RESULTS / 'profile' / f'{q}.txt').read_text().splitlines():
+        m = re.match(r'\s*([\d.]+)%\s+\[[.k]\]\s+(\S+)', line)
+        if not m:
+            continue
+        share, symbol = float(m[1]), m[2]
+        if k := re.match(r'ggml_(gemv|vec_dot)_(q\d_k|q8_0)_', symbol, re.IGNORECASE):
+            group = f'GEMV {k[2].upper()}'
+        elif symbol.startswith('ggml_gemm_'):
+            group = 'GEMM (prefill)'
+        elif symbol.startswith('repack_'):
+            group = 'Repacking (load)'
+        else:
+            group = 'Other'
+        out[group] = out.get(group, 0) + share
+    out['Other'] = out.get('Other', 0) + 100 - sum(out.values())
+    return out
 
-    for freq in [1500, 1800, 2100, 2400]:
-        for model, e_list, t_list in [('q4_k_m', q4_energy, q4_time), ('q8_0', q8_energy, q8_time)]:
-            perf = parse_perf(f'{RESULTS}/dvfs/perf_{model}_{freq}mhz.txt')
-            pi, pv = parse_pmic(f'{RESULTS}/dvfs/pmic_{model}_{freq}mhz.txt')
-            t = perf['time_s']
-            e_list.append(pi * pv * t)
-            t_list.append(t)
 
-    fig, ax1 = plt.subplots()
-    ax1.plot(freqs, q4_energy, 'o-', color='#2196F3', label='Q4_K_M energy')
-    ax1.plot(freqs, q8_energy, 's-', color='#F44336', label='Q8_0 energy')
-    ax1.set_xlabel('CPU frequency (GHz)')
-    ax1.set_ylabel('Energy (J)')
-    ax1.legend(fontsize=8)
-    ax1.set_xticks(freqs)
-    ax1.grid(True, alpha=0.3)
+def save(fig, name):
+    fig.savefig(HERE / f'{name}.pdf')
+    plt.close(fig)
+    print(f'  {name}.pdf')
 
-    plt.savefig(f'{OUTDIR}/fig2_dvfs_energy.pdf')
-    plt.close()
-    print('  fig2_dvfs_energy.pdf')
 
-# ============================================================
-# Figure 3: Thread scaling — IPC collapse
-# ============================================================
-def fig3_thread_ipc():
-    threads = [1, 2, 4]
+def write(name, text):
+    (HERE / f'{name}.tex').write_text(text)
+    print(f'  {name}.tex')
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7, 2.5))
 
-    for freq, ls in [(1500, '-'), (2400, '--')]:
-        q4_ipc, q8_ipc = [], []
-        q4_stall, q8_stall = [], []
-        for t in threads:
-            for model, ipc_list, stall_list in [('q4_k_m', q4_ipc, q4_stall), ('q8_0', q8_ipc, q8_stall)]:
-                perf = parse_perf(f'{RESULTS}/thread_dvfs/perf_{model}_t{t}_{freq}mhz.txt')
-                cy = perf['cpu-cycles']
-                ins = perf['instructions']
-                st = perf['stalled-cycles-backend']
-                ipc_list.append(ins / cy)
-                stall_list.append(st / cy * 100)
+def ink(kind):
+    return INK if BITS[kind] <= 4 else 'white'
 
-        ax1.plot(threads, q4_ipc, f'o{ls}', color='#2196F3', label=f'Q4 {freq//1000}G' if freq == 1500 else None)
-        ax1.plot(threads, q8_ipc, f's{ls}', color='#F44336', label=f'Q8 {freq//1000}G' if freq == 1500 else None)
 
-        ax2.plot(threads, q4_stall, f'o{ls}', color='#2196F3')
-        ax2.plot(threads, q8_stall, f's{ls}', color='#F44336')
+def thread_handles():
+    return [Line2D([], [], color=MUTED, marker=MARKERS[t], lw=0, markersize=5, label=f'{t} thread{"s" * (t > 1)}')
+            for t in THREADS]
 
-    ax1.set_xlabel('Threads')
-    ax1.set_ylabel('IPC')
-    ax1.set_xticks(threads)
-    ax1.set_ylim(0, 3)
-    ax1.legend(fontsize=7)
-    ax1.grid(True, alpha=0.3)
-    ax1.set_title('(a) IPC', fontsize=9)
 
-    ax2.set_xlabel('Threads')
-    ax2.set_ylabel('Backend stalls (%)')
-    ax2.set_xticks(threads)
-    ax2.set_ylim(0, 85)
-    ax2.grid(True, alpha=0.3)
-    ax2.set_title('(b) Backend stalls', fontsize=9)
+def fig_layout():
+    fig, ax = plt.subplots(figsize=(COLUMN, 1.45))
+    for i, (kind, parts) in enumerate(reversed(LAYOUT.items())):
+        left = 0
+        for part, size in parts:
+            ax.barh(i, size, left=left, height=0.62, color=PARTS[part][0], edgecolor='white', linewidth=0.5)
+            left += size
+        ax.text(left + 5, i, f'{left * 8 / 256:.2f} bits/weight', va='center', fontsize=7, color=MUTED)
+    ax.set_yticks(range(len(LAYOUT)), list(reversed(LAYOUT)))
+    ax.set_xlabel('Bytes per 256 weights')
+    ax.set_xlim(0, 350)
+    ax.set_xticks([0, 64, 128, 192, 256])
+    ax.grid(axis='y', visible=False)
+    ax.tick_params(axis='y', length=0)
+    ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=c) for c, _ in PARTS.values()],
+              labels=[n for _, n in PARTS.values()], loc='lower left', ncol=4, bbox_to_anchor=(-0.02, 1.0),
+              handlelength=1, columnspacing=0.9, handletextpad=0.4)
+    save(fig, 'fig_layout')
 
-    # Custom legend for line styles
-    from matplotlib.lines import Line2D
-    custom = [Line2D([0], [0], color='#2196F3', marker='o', label='Q4_K_M'),
-              Line2D([0], [0], color='#F44336', marker='s', label='Q8_0'),
-              Line2D([0], [0], color='gray', ls='-', label='1.5 GHz'),
-              Line2D([0], [0], color='gray', ls='--', label='2.4 GHz')]
-    ax2.legend(handles=custom, fontsize=6, loc='upper left')
 
-    plt.tight_layout()
-    plt.savefig(f'{OUTDIR}/fig3_thread_scaling.pdf')
-    plt.close()
-    print('  fig3_thread_scaling.pdf')
+def fig_composition():
+    kinds, params = composition()
+    fig, ax = plt.subplots(figsize=(COLUMN, 1.6))
+    for i, q in enumerate(reversed(QUANTS)):
+        total = weights(q)
+        left = 0
+        for kind in sorted((k for k in kinds[q] if k in BITS), key=BITS.get):
+            mb, share = kinds[q][kind] / 1e6, kinds[q][kind] / total
+            ax.barh(i, mb, left=left, height=0.74, color=RAMP[BITS[kind]], edgecolor='white', linewidth=0.8)
+            ax.text(left + mb / 2, i, f'{kind}\n{share:.0%}', ha='center', va='center', fontsize=7, linespacing=1,
+                    color=ink(kind))
+            left += mb
+        ax.text(left + 15, i, f'{total * 8 / params[q]:.2f} bits/weight', va='center', fontsize=7, color=MUTED)
+    ax.set_yticks(range(len(QUANTS)), [label(q) for q in reversed(QUANTS)])
+    ax.set_xlabel('Weight bytes (MB)')
+    ax.set_xlim(0, 1650)
+    ax.grid(axis='y', visible=False)
+    ax.tick_params(axis='y', length=0)
+    save(fig, 'fig_composition')
 
-# ============================================================
-# Figure 4: Per-function cache-miss attribution (pie chart)
-# ============================================================
-def fig4_cache_attribution():
-    data = [
-        ('GEMV Q6_K', 56.9),
-        ('GEMV Q4_K', 13.6),
-        ('GEMM Q4_K', 3.7),
-        ('GEMM Q6_K', 3.0),
-        ('vec_dot_f32', 2.8),
-        ('repack', 3.7),
-        ('flash_attn', 1.4),
-        ('Other', 15.0),
+
+def fig_cycles():
+    fig, ax = plt.subplots(figsize=(COLUMN, 1.6))
+    for i, q in enumerate(QUANTS):
+        d = decode(q)
+        cycles, stalled = d['cpu-cycles'] / 1e6, d['stalled-cycles-backend'] / 1e6
+        ax.bar(i, stalled, width=0.6, color=STALLED, edgecolor='white', linewidth=0.8)
+        ax.bar(i, cycles - stalled, bottom=stalled, width=0.6, color=ISSUING, edgecolor='white', linewidth=0.8)
+        ax.text(i, cycles + 8, f'IPC {d["ipc"]:.2f}', ha='center', va='bottom', fontsize=7)
+        ax.text(i, stalled / 2, f'{d["stall"]:.0%}', ha='center', va='center', fontsize=7, color='white')
+    ax.set_xticks(range(len(QUANTS)), [label(q) for q in QUANTS])
+    ax.set_ylabel('Cycles per token (M)')
+    ax.set_ylim(0, max(decode(q)['cpu-cycles'] for q in QUANTS) / 1e6 * 1.22)
+    ax.grid(axis='x', visible=False)
+    ax.tick_params(axis='x', length=0)
+    ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=ISSUING), plt.Rectangle((0, 0), 1, 1, color=STALLED)],
+              labels=['other cycles', 'back-end stall cycles'], loc='lower left', ncol=2,
+              bbox_to_anchor=(-0.02, 1.0), handlelength=1, columnspacing=1.2)
+    save(fig, 'fig_cycles')
+
+
+def attainable(mhz):
+    return max(decode(q, *c)['dram_bytes'] / decode(q, *c)['seconds'] for q in QUANTS for c in configs(q) if c[1] == mhz)
+
+
+def fig_roofline():
+    fig, ax = plt.subplots(figsize=(COLUMN, 2.0))
+    xmin, xmax = 0.1, 4
+    ridges = []
+    for mhz, ls, shade in [(FREQS[-1], '-', INK), (FREQS[0], '--', MUTED)]:
+        bytes_per_cycle = attainable(mhz) / (mhz * 1e6)
+        ridges.append(ISSUE_WIDTH / bytes_per_cycle)
+        ax.plot([xmin, ridges[-1]], [xmin * bytes_per_cycle, ISSUE_WIDTH], ls=ls, color=shade, lw=1, zorder=1)
+    ax.plot([min(ridges), xmax], [ISSUE_WIDTH] * 2, color=INK, lw=1, zorder=1)
+    ax.text(xmax / 1.04, ISSUE_WIDTH * 1.05, 'decode width', ha='right', va='bottom', fontsize=7.5)
+    offsets = {'q3_k_l': (6, 0, 'left'), 'q4_k_m': (-6, -2, 'right'), 'q6_k': (5, 8, 'left'), 'q8_0': (7, -7, 'left')}
+    for q in QUANTS:
+        hi, lo = decode(q, 1, FREQS[-1]), decode(q, 1, FREQS[0])
+        points = [(d['instructions'] / d['dram_bytes'], d['ipc']) for d in (hi, lo)]
+        ax.plot(*zip(*points), color=COLOR[q], lw=0.8, zorder=2)
+        ax.plot(*points[0], 'o', color=COLOR[q], markeredgecolor='white', markeredgewidth=0.6, markersize=6, zorder=3)
+        ax.plot(*points[1], 'o', color=COLOR[q], markerfacecolor='white', markeredgewidth=1.1, markersize=5.5,
+                zorder=3)
+        dx, dy, ha = offsets[q]
+        ax.annotate(label(q), points[0], xytext=(dx, dy), textcoords='offset points', ha=ha, va='center',
+                    fontsize=7.5)
+    handles = [Line2D([], [], color=INK, lw=1, marker='o', markersize=5, label='2.4 GHz'),
+               Line2D([], [], color=MUTED, lw=1, ls='--', marker='o', markerfacecolor='white', markersize=5,
+                      label='1.5 GHz')]
+    ax.legend(handles=handles, loc='lower right', handlelength=2.4)
+    ax.set_xscale('log')
+    ax.set_yscale('log')
+    ax.set_xlim(xmin, xmax)
+    ax.set_ylim(0.5, 6)
+    ax.set_xlabel('Instructions per DRAM byte')
+    ax.set_ylabel('Instructions per cycle')
+    ax.set_yticks([0.5, 1, 2, 4], ['0.5', '1', '2', '4'])
+    ax.set_xticks([0.1, 0.2, 0.5, 1, 2, 4], ['0.1', '0.2', '0.5', '1', '2', '4'])
+    ax.minorticks_off()
+    save(fig, 'fig_roofline')
+
+
+def fig_attribution():
+    rest = {'GEMM (prefill)': '#8f8f8f', 'repacking': '#b8b8b8', 'other': '#dedede'}
+    names = {'GEMM (prefill)': 'GEMM (prefill)', 'Repacking (load)': 'repacking', 'Other': 'other'}
+    fig, ax = plt.subplots(figsize=(COLUMN, 1.6))
+    for i, q in enumerate(reversed(QUANTS)):
+        shares = {names.get(g, g): v for g, v in profile(q).items()}
+        for g in [g for g in shares if g != 'other' and shares[g] < 1]:
+            shares['other'] += shares.pop(g)
+        gemv = sorted((g for g in shares if g.startswith('GEMV')), key=lambda g: BITS[g.split()[1]])
+        left = 0
+        for g in gemv + [g for g in rest if g in shares]:
+            v, kind = shares[g], g.split()[1] if g in gemv else None
+            ax.barh(i, v, left=left, height=0.74, color=RAMP[BITS[kind]] if kind else rest[g], edgecolor='white',
+                    linewidth=0.8)
+            if kind:
+                ax.text(left + v / 2, i, f'{kind}\n{v:.0f}%', ha='center', va='center', fontsize=7, linespacing=1,
+                        color=ink(kind))
+            elif v >= 5:
+                ax.text(left + v / 2, i, f'{v:.0f}%', ha='center', va='center', fontsize=7)
+            left += v
+    ax.set_yticks(range(len(QUANTS)), [label(q) for q in reversed(QUANTS)])
+    ax.set_xlim(0, 100)
+    ax.set_xticks([0, 25, 50, 75, 100], ['0', '25', '50', '75', '100%'])
+    ax.set_xlabel('Share of sampled L1D refills')
+    ax.grid(axis='y', visible=False)
+    ax.tick_params(axis='y', length=0)
+    swatches = {'GEMV': RAMP[5], **rest}
+    ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=c) for c in swatches.values()], labels=list(swatches),
+              loc='lower left', ncol=4, bbox_to_anchor=(-0.02, 1.0), handlelength=1, columnspacing=1.0,
+              handletextpad=0.4)
+    save(fig, 'fig_attribution')
+
+
+def fig_dvfs():
+    fig, axes = plt.subplots(1, 2, figsize=(TEXT, 2.1), sharey=True, gridspec_kw={'wspace': 0.08})
+    top = 0
+    for ax, key, title in [(axes[0], 'joules', 'VDD_CORE rail'), (axes[1], 'total_joules', 'All PMIC rails')]:
+        for q in QUANTS:
+            points = [decode(q, 1, mhz) for mhz in FREQS]
+            xs = [1e3 * d['seconds'] for d in points]
+            ys = [1e3 * d[key] for d in points]
+            ax.plot(xs, ys, '-o', color=COLOR[q], markeredgecolor='white', markeredgewidth=0.6, label=label(q))
+            top = max(top, *ys)
+            if q == 'q3_k_l':
+                for mhz, xv, yv in zip(FREQS, xs, ys):
+                    ax.annotate(f'{mhz / 1000:.1f}', (xv, yv), xytext=(0, -10), textcoords='offset points',
+                                fontsize=7, color=MUTED, ha='center')
+        ax.set_title(title, loc='left', fontsize=8)
+        ax.set_xlabel('Time per token (ms)')
+    axes[0].set_ylim(0, top * 1.08)
+    axes[0].set_ylabel('Energy per token (mJ)')
+    axes[0].legend(loc='lower right', ncol=2, handlelength=1.6)
+    save(fig, 'fig_dvfs')
+
+
+def fig_threads():
+    fig, axes = plt.subplots(1, 2, figsize=(COLUMN, 1.9), sharex=True, sharey=True, gridspec_kw={'wspace': 0.1})
+    for ax, q in zip(axes, PAIR):
+        for mhz in (FREQS[-1], FREQS[0]):
+            points = [decode(q, t, mhz) for t in THREADS]
+            xs = [1e3 * d['seconds'] for d in points]
+            ys = [1e3 * d['total_joules'] for d in points]
+            ax.plot(xs, ys, color=COLOR[q], lw=1, zorder=2)
+            for t, xv, yv in zip(THREADS, xs, ys):
+                ax.plot(xv, yv, MARKERS[t], color=COLOR[q], markerfacecolor=COLOR[q] if mhz == FREQS[0] else 'white',
+                        markeredgewidth=1, markersize=5.5, zorder=3)
+        ax.set_title(label(q), loc='left', fontsize=8)
+        ax.set_xlabel('Time per token (ms)')
+    clocks = [Line2D([], [], color=MUTED, lw=1, marker='o', markersize=5, label='1.5 GHz'),
+              Line2D([], [], color=MUTED, lw=1, marker='o', markerfacecolor='white', markersize=5, label='2.4 GHz')]
+    axes[0].legend(handles=clocks, loc='lower right', handlelength=1.6)
+    axes[1].legend(handles=thread_handles(), loc='lower right', handletextpad=0.3)
+    axes[0].set_ylabel('Total energy per token (mJ)')
+    axes[0].set_ylim(0, None)
+    save(fig, 'fig_threads')
+
+
+def fig_pareto():
+    fig, ax = plt.subplots(figsize=(COLUMN, 2.0))
+    points = [(q, c, decode(q, *c)) for q in QUANTS for c in configs(q)]
+    for q, c, d in points:
+        ax.plot(1e3 * d['seconds'], 1e3 * d['total_joules'], MARKERS[c[0]], color=COLOR[q], markersize=5.5,
+                markeredgecolor='white', markeredgewidth=0.5, zorder=3)
+    front, best = [], float('inf')
+    for q, c, d in sorted(points, key=lambda p: p[2]['seconds']):
+        if d['total_joules'] < best:
+            best = d['total_joules']
+            front.append((1e3 * d['seconds'], 1e3 * best))
+    ax.step(*zip(*front), where='post', color=MUTED, lw=0.9, ls='--', zorder=2)
+    for q in PAIR:
+        d = decode(q, THREADS[-1], FREQS[-1])
+        ax.annotate('default', (1e3 * d['seconds'], 1e3 * d['total_joules']), xytext=(0, 7),
+                    textcoords='offset points', ha='center', fontsize=7, color=MUTED)
+    handles = [Line2D([], [], color=COLOR[q], marker='o', lw=0, markersize=5, label=label(q)) for q in QUANTS]
+    ax.legend(handles=handles + thread_handles(), loc='lower right', ncol=2, handletextpad=0.3, columnspacing=0.8)
+    ax.set_xlabel('Time per token (ms)')
+    ax.set_ylabel('Total energy per token (mJ)')
+    ax.set_xlim(60, 330)
+    ax.set_ylim(0, 1100)
+    save(fig, 'fig_pareto')
+
+
+def dram_fit():
+    points = [decode(q, 1, mhz) for q in QUANTS for mhz in FREQS]
+    sbb = sum(d['dram_bytes'] ** 2 for d in points)
+    sbt = sum(d['dram_bytes'] * d['seconds'] for d in points)
+    stt = sum(d['seconds'] ** 2 for d in points)
+    sbe = sum(d['dram_bytes'] * d['dram_joules'] for d in points)
+    ste = sum(d['seconds'] * d['dram_joules'] for d in points)
+    det = sbb * stt - sbt ** 2
+    per_byte = (sbe * stt - ste * sbt) / det
+    watts = (sbb * ste - sbt * sbe) / det
+    predicted = [per_byte * d['dram_bytes'] + watts * d['seconds'] for d in points]
+    actual = [d['dram_joules'] for d in points]
+    residual = sum((a - b) ** 2 for a, b in zip(actual, predicted))
+    total = sum((a - mean(actual)) ** 2 for a in actual)
+    return per_byte, watts, 1 - residual / total
+
+
+def fig_energy():
+    fig, ax = plt.subplots(figsize=(COLUMN, 1.85))
+    parts = [('joules', CORE, 'VDD_CORE'), ('dram_joules', DRAM, 'DRAM'), ('other_joules', OTHER, 'other rails')]
+    top = 0
+    for i, q in enumerate(QUANTS):
+        for offset, mhz in [(-0.19, 2400), (0.19, 1500)]:
+            d = decode(q, 1, mhz)
+            bottom = 0
+            for key, color, _ in parts:
+                ax.bar(i + offset, 1e3 * d[key], bottom=bottom, width=0.34, color=color, edgecolor='white',
+                       linewidth=0.8)
+                bottom += 1e3 * d[key]
+            ax.text(i + offset, bottom + 10, f'{bottom:.0f}', ha='center', va='bottom', fontsize=7)
+            ax.text(i + offset, -15, f'{mhz / 1000:.1f}', ha='center', va='top', fontsize=7, color=MUTED)
+            top = max(top, bottom)
+    ax.set_xticks(range(len(QUANTS)), [label(q) for q in QUANTS])
+    ax.tick_params(axis='x', length=0, pad=11)
+    ax.set_ylabel('Energy per token (mJ)')
+    ax.set_ylim(0, top * 1.15)
+    ax.grid(axis='x', visible=False)
+    ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=c) for _, c, _ in parts], labels=[n for _, _, n in parts],
+              loc='lower left', ncol=3, bbox_to_anchor=(-0.02, 1.0), handlelength=1, columnspacing=1.2)
+    save(fig, 'fig_energy')
+
+
+def tab_per_token():
+    _, params = composition()
+    d = {q: decode(q) for q in QUANTS}
+    rows = [
+        ('Weight bytes (MB)', lambda q: f'{weights(q) / 1e6:.0f}'),
+        ('DRAM reads (MB)', lambda q: f'{d[q]["dram_bytes"] / 1e6:.0f}'),
+        (r'\quad ratio to weight bytes', lambda q: f'{d[q]["dram_bytes"] / weights(q):.3f}'),
+        ('DRAM bandwidth (GB/s)', lambda q: f'{d[q]["dram_bytes"] / d[q]["seconds"] / 1e9:.1f}'),
+        ('L1D refills per DRAM line', lambda q: f'{d[q]["L1-dcache-load-misses"] / d[q]["LLC-load-misses"]:.2f}'),
+        None,
+        ('Instructions (M)', lambda q: f'{d[q]["instructions"] / 1e6:,.0f}'),
+        (r'\quad per weight', lambda q: f'{d[q]["instructions"] / params[q]:.2f}'),
+        ('Cycles (M)', lambda q: f'{d[q]["cpu-cycles"] / 1e6:.0f}'),
+        ('IPC', lambda q: f'{d[q]["ipc"]:.2f}'),
+        (r'Back-end stall cycles (\%)', lambda q: f'{100 * d[q]["stall"]:.0f}'),
+        ('Time (ms)', lambda q: f'{1e3 * d[q]["seconds"]:.0f}'),
+        None,
+        ('VDD\\_CORE energy (mJ)', lambda q: f'{1e3 * d[q]["joules"]:.0f}'),
+        ('DRAM energy (mJ)', lambda q: f'{1e3 * d[q]["dram_joules"]:.0f}'),
+        ('Other rails energy (mJ)', lambda q: f'{1e3 * d[q]["other_joules"]:.0f}'),
+        ('Total energy (mJ)', lambda q: f'{1e3 * d[q]["total_joules"]:.0f}'),
+        ('VDD\\_CORE power (W)', lambda q: f'{d[q]["watts"]:.2f}'),
+        ('Total power (W)', lambda q: f'{d[q]["total_joules"] / d[q]["seconds"]:.2f}'),
     ]
-    labels = [d[0] for d in data]
-    sizes = [d[1] for d in data]
-    colors = ['#F44336', '#E91E63', '#FF9800', '#FFC107',
-              '#4CAF50', '#2196F3', '#9C27B0', '#9E9E9E']
-    explode = [0.05, 0, 0, 0, 0, 0, 0, 0]
+    write('tab_per_token', ''.join(r'\midrule' + '\n' if row is None else
+                                   f'{row[0]} & ' + ' & '.join(row[1](q) for q in QUANTS) + r' \\' + '\n'
+                                   for row in rows))
 
-    fig, ax = plt.subplots(figsize=(4, 3))
-    wedges, texts, autotexts = ax.pie(sizes, labels=None, autopct='%1.0f%%',
-                                       colors=colors, explode=explode,
-                                       textprops={'fontsize': 7},
-                                       pctdistance=0.75)
-    ax.legend(wedges, labels, loc='center left', bbox_to_anchor=(1, 0.5), fontsize=7)
-    ax.set_title('Q4_K_M cache-miss attribution', fontsize=9)
 
-    plt.savefig(f'{OUTDIR}/fig4_cache_attribution.pdf')
-    plt.close()
-    print('  fig4_cache_attribution.pdf')
+def configs(q):
+    out = [(1, mhz) for mhz in FREQS]
+    if q in PAIR:
+        out += [(t, mhz) for t in THREADS[1:] for mhz in [FREQS[0], FREQS[-1]]]
+    return out
 
-# ============================================================
+
+def idle_rails():
+    with (RESULTS / 'validation' / 'idle_b2b.energy').open() as f:
+        rows = list(csv.DictReader(f))
+    seconds = [(int(r['end_ns']) - int(r['start_ns'])) / 1e9 for r in rows]
+    rails = [k[:-2] for k in rows[0] if k.endswith('_J')]
+    watts = {rail: mean(float(r[f'{rail}_J']) / t for r, t in zip(rows, seconds)) for rail in rails}
+    volts = {rail: mean(float(r[f'{rail}_V']) for r in rows) for rail in rails}
+    return watts, volts
+
+
+def tab_rails():
+    idle, volts = idle_rails()
+    lo, hi = decode('q4_k_m', 1, FREQS[0]), decode('q4_k_m', 1, FREQS[-1])
+    power = {rail: (idle[rail], lo[f'rail:{rail}'] / lo['seconds'], hi[f'rail:{rail}'] / hi['seconds']) for rail in idle}
+    order = ['VDD_CORE', 'DDR_VDD2', 'DDR_VDDQ'] + sorted((r for r in idle if not r.startswith(('VDD', 'DDR'))),
+                                                          key=lambda r: -power[r][2])
+    lines = [f'{rail.replace("_", chr(92) + "_")} & {volts[rail]:.2f} & ' + ' & '.join(f'{w:.2f}' for w in power[rail])
+             + r' \\' for rail in order]
+    totals = [sum(p[i] for p in power.values()) for i in range(3)]
+    lines += [r'\midrule', 'Total & & ' + ' & '.join(f'{w:.2f}' for w in totals) + r' \\']
+    write('tab_rails', '\n'.join(lines) + '\n')
+
+
+def throttled(d, config):
+    return d['ghz'] < 0.99 * config[1] / 1000
+
+
+def tab_configs():
+    lines = []
+    for q in QUANTS:
+        points = {c: decode(q, *c) for c in configs(q)}
+        best = min(points, key=lambda c: points[c]['total_joules'])
+        for i, c in enumerate(points):
+            d = points[c]
+            ghz = f'{c[1] / 1000:.1f}' + (r'$^\dagger$' if throttled(d, c) else '')
+            cells = [f'{c[0]}', ghz, f'{d["volts"]:.3f}', f'{1e3 * d["seconds"]:.0f}',
+                     f'{d["cpu-cycles"] / 1e6:.0f}', f'{d["ipc"]:.2f}', f'{100 * d["stall"]:.0f}',
+                     f'{d["dram_bytes"] / d["seconds"] / 1e9:.1f}', f'{d["watts"]:.2f}',
+                     f'{d["total_joules"] / d["seconds"]:.2f}', f'{1e3 * d["joules"]:.0f}',
+                     f'{1e3 * d["dram_joules"]:.0f}', f'{1e3 * d["other_joules"]:.0f}',
+                     f'{1e3 * d["total_joules"]:.0f}']
+            if c == best:
+                cells = [rf'\textbf{{{x}}}' for x in cells]
+            head = rf'\multirow{{{len(points)}}}{{*}}{{{tex(q)}}}' if i == 0 else ''
+            lines.append(' & '.join([head] + cells) + r' \\')
+        lines.append(r'\midrule')
+    write('tab_configs', '\n'.join(lines[:-1]) + '\n')
+
+
+
+def validation():
+    folder = RESULTS / 'validation'
+    idle = {}
+    for mode in ('b2b', '1hz'):
+        with (folder / f'idle_{mode}.energy').open() as f:
+            rows = list(csv.DictReader(f))
+        idle[mode] = mean(float(r['VDD_CORE_J']) / ((int(r['end_ns']) - int(r['start_ns'])) / 1e9) for r in rows)
+    real, user, system = map(float, (folder / 'sampler.time').read_text().split(','))
+    return idle, 100 * (user + system) / real
+
+
+def change(new, old):
+    return 100 * (new / old - 1)
+
+
+def span(values, digits=0):
+    return f'{min(values):.{digits}f}', f'{max(values):.{digits}f}'
+
+
+def numbers():
+    _, params = composition()
+    kquants = [q for q in QUANTS if q != 'q8_0']
+    top = {q: decode(q) for q in QUANTS}
+    low = {q: decode(q, 1, FREQS[0]) for q in QUANTS}
+    v = {}
+
+    def put(key, value):
+        v[key] = value
+
+    def put_span(key, values, digits=0):
+        v[f'{key}-lo'], v[f'{key}-hi'] = span(values, digits)
+
+    every = [r for q in QUANTS for c in configs(q) for n in (SHORT, LONG) for r in runs(q, *c, n)]
+    single = [runs(q, 1, mhz, n) for q in QUANTS for mhz in FREQS for n in (SHORT, LONG)]
+    steady = [(r, c) for q in QUANTS for c in configs(q) if not throttled(decode(q, *c), c)
+              for n in (SHORT, LONG) for r in runs(q, *c, n)]
+    hot = [decode(q, *c)['ghz'] for q in PAIR for c in configs(q) if throttled(decode(q, *c), c)]
+    put('runs', f'{len(every)}')
+    put('inst-spread', f'{max(100 * (max(r["instructions"] for r in g) / min(r["instructions"] for r in g) - 1) for g in single):.2f}')
+    put('freq-dev', f'{max(abs(r["cpu-cycles"] / r["task-clock"] / (c[1] * 1e-3) - 1) * 100 for r, c in steady):.1f}')
+    put_span('eff', hot, 1)
+    put('rate', f'{mean(r["samples"] / r["seconds"] for r in every):.0f}')
+    with (RESULTS / 'runs' / 'thermal.csv').open() as f:
+        put('temp-max', f'{max(float(row["temp_after_c"]) for row in csv.DictReader(f)):.0f}')
+    rails, _ = idle_rails()
+    put('idle-total', f'{sum(rails.values()):.2f}')
+    put('idle-other', f'{sum(w for r, w in rails.items() if not r.startswith(("VDD", "DDR"))):.2f}')
+    idle, cpu = validation()
+    put('idle-b2b', f'{idle["b2b"]:.3f}')
+    put('idle-1hz', f'{idle["1hz"]:.3f}')
+    put('sampler-cpu', f'{cpu:.1f}')
+    put('sem-max', f'{max(100 * decode(q, *c)["total_joules_sem"] / decode(q, *c)["total_joules"] for q in QUANTS for c in configs(q)):.1f}')
+
+    put_span('excess', [change(top[q]['dram_bytes'], weights(q)) for q in QUANTS], 1)
+    put_span('excessmb', [(top[q]['dram_bytes'] - weights(q)) / 1e6 for q in QUANTS])
+    put('l3-times', f'{min(weights(q) for q in QUANTS) / 2 ** 21:.0f}')
+
+    for q in QUANTS:
+        d = top[q]
+        put(f'cyc-{q}', f'{d["cpu-cycles"] / 1e6:.0f}')
+        put(f'ipw-{q}', f'{d["instructions"] / params[q]:.2f}')
+        put(f'ipc-{q}', f'{d["ipc"]:.2f}')
+        put(f'stall-{q}', f'{100 * d["stall"]:.0f}')
+        put(f'bw-{q}', f'{d["dram_bytes"] / d["seconds"] / 1e9:.1f}')
+        put(f'int-{q}', f'{d["instructions"] / d["dram_bytes"]:.2f}')
+        put(f'ipc15-{q}', f'{low[q]["ipc"]:.2f}')
+        put(f'ms-{q}', f'{1e3 * d["seconds"]:.0f}')
+        put(f'total-{q}', f'{1e3 * d["total_joules"]:.0f}')
+    put_span('ipw', [top[q]['instructions'] / params[q] for q in kquants], 2)
+    put_span('kipc', [top[q]['ipc'] for q in kquants], 1)
+    put_span('kstall', [100 * top[q]['stall'] for q in kquants])
+    put_span('kbw', [top[q]['dram_bytes'] / top[q]['seconds'] / 1e9 for q in kquants], 1)
+    put_span('kint', [top[q]['instructions'] / top[q]['dram_bytes'] for q in kquants], 1)
+    put('bwpeak-q8_0', f'{100 * top["q8_0"]["dram_bytes"] / top["q8_0"]["seconds"] / PEAK_BANDWIDTH:.0f}')
+    put('q3-cyc-more', f'{change(top["q3_k_l"]["cpu-cycles"], top["q4_k_m"]["cpu-cycles"]):.0f}')
+    put('q3-inst-more', f'{change(top["q3_k_l"]["instructions"], top["q4_k_m"]["instructions"]):.0f}')
+    put('q3-energy-more', f'{change(top["q3_k_l"]["total_joules"], top["q4_k_m"]["total_joules"]):.0f}')
+    for mhz in FREQS:
+        bytes_per_cycle = attainable(mhz) / (mhz * 1e6)
+        put(f'att-{mhz}', f'{attainable(mhz) / 1e9:.1f}')
+        put(f'attc-{mhz}', f'{bytes_per_cycle:.1f}')
+        put(f'ridge-{mhz}', f'{ISSUE_WIDTH / bytes_per_cycle:.2f}')
+    put('peak', f'{PEAK_BANDWIDTH / 1e9:.1f}')
+    put('q8-cyc-step', f'{change(decode("q8_0", 1, 2100)["cpu-cycles"], decode("q8_0", 1, 1800)["cpu-cycles"]):.0f}')
+    put('kcyc-hi', f'{max(abs(change(top[q]["cpu-cycles"], low[q]["cpu-cycles"])) for q in kquants):.0f}')
+    put('l1-k-lo', f'{min(top[q]["L1-dcache-load-misses"] / top[q]["LLC-load-misses"] for q in kquants):.2f}')
+    put('l1-k-hi', f'{max(top[q]["L1-dcache-load-misses"] / top[q]["LLC-load-misses"] for q in kquants):.2f}')
+    put('l1-q8_0', f'{top["q8_0"]["L1-dcache-load-misses"] / top["q8_0"]["LLC-load-misses"]:.2f}')
+    put('csave-hi', f'{max(-change(low[q]["joules"], top[q]["joules"]) for q in QUANTS):.0f}')
+
+    shares = {q: profile(q) for q in QUANTS}
+    put_span('gemv', [sum(x for g, x in shares[q].items() if g.startswith('GEMV')) for q in QUANTS])
+    put('q3k-share', f'{shares["q3_k_l"].get("GEMV Q3_K", 0):.0f}')
+    put('q3q6-share', f'{shares["q3_k_l"].get("GEMV Q6_K", 0):.0f}')
+
+    put('v-1500', f'{mean(low[q]["volts"] for q in QUANTS):.3f}')
+    put('v-2400', f'{mean(top[q]["volts"] for q in QUANTS):.3f}')
+    put_span('pow-ratio', [top[q]['watts'] / low[q]['watts'] for q in QUANTS], 2)
+    put('v2f-ratio', f'{float(v["v-2400"]) ** 2 * FREQS[-1] / (float(v["v-1500"]) ** 2 * FREQS[0]):.2f}')
+    put_span('ktime', [change(low[q]['seconds'], top[q]['seconds']) for q in kquants])
+    put_span('kcore', [-change(low[q]['joules'], top[q]['joules']) for q in kquants])
+    put('q8-cyc-drop', f'{-change(low["q8_0"]["cpu-cycles"], top["q8_0"]["cpu-cycles"]):.0f}')
+    put('q8-time', f'{change(low["q8_0"]["seconds"], top["q8_0"]["seconds"]):.0f}')
+    put('q8-core', f'{-change(low["q8_0"]["joules"], top["q8_0"]["joules"]):.0f}')
+    put_span('tsave', [-change(low[q]['total_joules'], top[q]['total_joules']) for q in QUANTS])
+
+    single = [decode(q, 1, mhz) for q in QUANTS for mhz in FREQS]
+    put_span('coreshare', [100 * d['joules'] / d['total_joules'] for d in single])
+    put_span('dramshare', [100 * d['dram_joules'] / d['total_joules'] for d in single])
+    put_span('otherw', [d['other_joules'] / d['seconds'] for d in single], 1)
+    put_span('other15', [100 * low[q]['other_joules'] / low[q]['total_joules'] for q in QUANTS])
+    put_span('other24', [100 * top[q]['other_joules'] / top[q]['total_joules'] for q in QUANTS])
+    per_byte, watts, r2 = dram_fit()
+    put('dram-pj', f'{per_byte * 1e12:.0f}')
+    put('dram-pjbit', f'{per_byte * 1e12 / 8:.1f}')
+    put('dram-mw', f'{watts * 1e3:.0f}')
+    put('dram-r2', f'{r2:.2f}')
+    put('dram-halve', f'{per_byte * (weights("q8_0") - weights("q4_k_m")) * 1e3:.0f}')
+
+    saves, slows = [], []
+    for q in PAIR:
+        default, naive = decode(q, THREADS[-1], FREQS[-1]), decode(q, 1, FREQS[-1])
+        best_config = min(configs(q), key=lambda c: decode(q, *c)['total_joules'])
+        best = decode(q, *best_config)
+        put(f'best-{q}', f'{best_config[0]} thread{"s" * (best_config[0] > 1)} at {best_config[1] / 1000:.1f}~GHz')
+        saves.append(-change(best['total_joules'], default['total_joules']))
+        slows.append(change(best['seconds'], default['seconds']))
+        put(f'save-{q}', f'{saves[-1]:.0f}')
+        put(f'slow-{q}', f'{slows[-1]:.0f}')
+        put(f'save1-{q}', f'{-change(best["total_joules"], naive["total_joules"]):.0f}')
+        put(f'speed1-{q}', f'{naive["seconds"] / best["seconds"]:.1f}')
+        for t in THREADS[1:]:
+            for mhz in (FREQS[0], FREQS[-1]):
+                d = decode(q, t, mhz)
+                put(f'speedup{t}-{mhz}-{q}', f'{decode(q, 1, mhz)["seconds"] / d["seconds"]:.2f}')
+                put(f'stall{t}-{mhz}-{q}', f'{100 * d["stall"]:.0f}')
+                put(f'bw{t}-{mhz}-{q}', f'{d["dram_bytes"] / d["seconds"] / 1e9:.1f}')
+    q4, q8 = decode('q4_k_m', 1, FREQS[0]), decode('q8_0', 1, FREQS[-1])
+    put('q4-tsave', f'{-change(min(decode("q4_k_m", t, FREQS[0])["total_joules"] for t in THREADS[1:]), q4["total_joules"]):.0f}')
+    put('q8-t4-slower', f'{change(decode("q8_0", THREADS[-1], FREQS[-1])["seconds"], q8["seconds"]):.0f}')
+    put('q8-t4-more', f'{change(decode("q8_0", THREADS[-1], FREQS[-1])["total_joules"], q8["total_joules"]):.0f}')
+    every_config = [(q, c) for q in QUANTS for c in configs(q)]
+    best_q, best_c = min(every_config, key=lambda x: decode(x[0], *x[1])['total_joules'])
+    best = decode(best_q, *best_c)
+    best_q8 = min(decode('q8_0', *c)['total_joules'] for c in configs('q8_0'))
+    put('configs', f'{len(every_config)}')
+    put('best-mj', f'{1e3 * best["total_joules"]:.0f}')
+    put('best-ms', f'{1e3 * best["seconds"]:.0f}')
+    put('best-tps', f'{1 / best["seconds"]:.0f}')
+    put('vs-q8', f'{-change(best["total_joules"], best_q8):.0f}')
+    put_span('save', saves)
+    put_span('slow', slows)
+    write('numbers', ''.join(f'\\defval{{{key}}}{{{value}}}\n' for key, value in v.items()))
+
+
 if __name__ == '__main__':
-    print('Generating figures...')
-    fig1_quant_ipc()
-    fig2_dvfs_energy()
-    fig3_thread_ipc()
-    fig4_cache_attribution()
-    print('Done.')
+    for job in [fig_layout, fig_pareto, fig_composition, fig_cycles, fig_roofline, fig_attribution, fig_dvfs, fig_energy, fig_threads,
+                tab_per_token, tab_configs, tab_rails, numbers]:
+        job()

@@ -4,12 +4,13 @@ FLAGS    = -interaction=nonstopmode -halt-on-error
 SRCDIR   = src
 BUILDDIR = build
 OUT      = $(BUILDDIR)/main.pdf
+GEN      = $(wildcard figures/*.pdf) $(wildcard figures/*.tex)
 
-.PHONY: all clean watch
+.PHONY: all clean watch figures
 
 all: $(OUT)
 
-$(OUT): $(SRCDIR)/main.tex $(SRCDIR)/references.bib | $(BUILDDIR)
+$(OUT): $(SRCDIR)/main.tex $(SRCDIR)/references.bib $(GEN) | $(BUILDDIR)
 	cp $(SRCDIR)/*.tex $(SRCDIR)/*.bib $(BUILDDIR)/
 
 	cd $(BUILDDIR) && $(TEX) $(FLAGS) main.tex
@@ -19,6 +20,9 @@ $(OUT): $(SRCDIR)/main.tex $(SRCDIR)/references.bib | $(BUILDDIR)
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
+
+figures:
+	cd figures && uv run generate.py
 
 clean:
 	rm -rf $(BUILDDIR)
