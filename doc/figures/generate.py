@@ -22,7 +22,7 @@ FREQS = [1500, 1800, 2100, 2400]
 THREADS = [1, 2, 4]
 SHORT, LONG = 16, 80
 LINE_BYTES = 64
-ISSUE_WIDTH = 4
+DECODE_WIDTH = 4
 PEAK_BANDWIDTH = 4267e6 * 4
 BITS = {'Q3_K': 3, 'Q4_K': 4, 'Q5_K': 5, 'Q6_K': 6, 'Q8_0': 8}
 
@@ -261,10 +261,10 @@ def fig_roofline():
     ridges = []
     for mhz, ls, shade in [(FREQS[-1], '-', INK), (FREQS[0], '--', MUTED)]:
         bytes_per_cycle = attainable(mhz) / (mhz * 1e6)
-        ridges.append(ISSUE_WIDTH / bytes_per_cycle)
-        ax.plot([xmin, ridges[-1]], [xmin * bytes_per_cycle, ISSUE_WIDTH], ls=ls, color=shade, lw=1, zorder=1)
-    ax.plot([min(ridges), xmax], [ISSUE_WIDTH] * 2, color=INK, lw=1, zorder=1)
-    ax.text(xmax / 1.04, ISSUE_WIDTH * 1.05, 'decode width', ha='right', va='bottom', fontsize=7.5)
+        ridges.append(DECODE_WIDTH / bytes_per_cycle)
+        ax.plot([xmin, ridges[-1]], [xmin * bytes_per_cycle, DECODE_WIDTH], ls=ls, color=shade, lw=1, zorder=1)
+    ax.plot([min(ridges), xmax], [DECODE_WIDTH] * 2, color=INK, lw=1, zorder=1)
+    ax.text(xmax / 1.04, DECODE_WIDTH * 1.05, 'decode width', ha='right', va='bottom', fontsize=7.5)
     offsets = {'q3_k_l': (6, 0, 'left'), 'q4_k_m': (-6, -2, 'right'), 'q6_k': (5, 8, 'left'), 'q8_0': (7, -7, 'left')}
     for q in QUANTS:
         hi, lo = decode(q, 1, FREQS[-1]), decode(q, 1, FREQS[0])
@@ -383,7 +383,7 @@ def fig_pareto():
     ax.step(*zip(*front), where='post', color=MUTED, lw=0.9, ls='--', zorder=2)
     for q in PAIR:
         d = decode(q, THREADS[-1], FREQS[-1])
-        ax.annotate('default', (1e3 * d['seconds'], 1e3 * d['total_joules']), xytext=(0, 7),
+        ax.annotate('ref.', (1e3 * d['seconds'], 1e3 * d['total_joules']), xytext=(0, 7),
                     textcoords='offset points', ha='center', fontsize=7, color=MUTED)
     handles = [Line2D([], [], color=COLOR[q], marker='o', lw=0, markersize=5, label=label(q)) for q in QUANTS]
     ax.legend(handles=handles + thread_handles(), loc='lower right', ncol=2, handletextpad=0.3, columnspacing=0.8)
@@ -495,6 +495,28 @@ def tab_rails():
     write('tab_rails', '\n'.join(lines) + '\n')
 
 
+def tab_idle_sensitivity():
+    idle, _ = idle_rails()
+    idle_watts = sum(idle.values())
+    mhz = FREQS[0]
+    lines = []
+    for q, threads in [('q4_k_m', 1), ('q4_k_m', 2), ('q4_k_m', 4), ('q8_0', 1)]:
+        point = decode(q, threads, mhz)
+        # Subtract idle energy per run to preserve energy-time covariance.
+        short, long = [
+            [r['total_joules'] - idle_watts * r['seconds'] for r in runs(q, threads, mhz, n)]
+            for n in (SHORT, LONG)
+        ]
+        energy = (mean(long) - mean(short)) / (LONG - SHORT)
+        energy_sem = (sem(short) ** 2 + sem(long) ** 2) ** 0.5 / (LONG - SHORT)
+        lines.append(
+            f'{tex(q)} & {threads} & {1e3 * point["seconds"]:.0f}'
+            rf' & $ {1e3 * point["total_joules"]:.1f} \pm {1e3 * point["total_joules_sem"]:.1f}$'
+            rf' & $ {1e3 * energy:.1f} \pm {1e3 * energy_sem:.1f}$' + r' \\'
+        )
+    write('tab_idle_sensitivity', '\n'.join(lines) + '\n')
+
+
 def throttled(d, config):
     return d['ghz'] < 0.99 * config[1] / 1000
 
@@ -565,7 +587,9 @@ def numbers():
     put_span('eff', hot, 1)
     put('rate', f'{mean(r["samples"] / r["seconds"] for r in every):.0f}')
     with (RESULTS / 'runs' / 'thermal.csv').open() as f:
-        put('temp-max', f'{max(float(row["temp_after_c"]) for row in csv.DictReader(f)):.0f}')
+        thermal = list(csv.DictReader(f))
+    put('temp-max', f'{max(float(row["temp_after_c"]) for row in thermal):.0f}')
+    put_span('temp-start', [float(row['temp_before_c']) for row in thermal], 1)
     rails, _ = idle_rails()
     put('idle-total', f'{sum(rails.values()):.2f}')
     put('idle-other', f'{sum(w for r, w in rails.items() if not r.startswith(("VDD", "DDR"))):.2f}')
@@ -603,7 +627,7 @@ def numbers():
         bytes_per_cycle = attainable(mhz) / (mhz * 1e6)
         put(f'att-{mhz}', f'{attainable(mhz) / 1e9:.1f}')
         put(f'attc-{mhz}', f'{bytes_per_cycle:.1f}')
-        put(f'ridge-{mhz}', f'{ISSUE_WIDTH / bytes_per_cycle:.2f}')
+        put(f'ridge-{mhz}', f'{DECODE_WIDTH / bytes_per_cycle:.2f}')
     put('peak', f'{PEAK_BANDWIDTH / 1e9:.1f}')
     put('q8-cyc-step', f'{change(decode("q8_0", 1, 2100)["cpu-cycles"], decode("q8_0", 1, 1800)["cpu-cycles"]):.0f}')
     put('kcyc-hi', f'{max(abs(change(top[q]["cpu-cycles"], low[q]["cpu-cycles"])) for q in kquants):.0f}')
@@ -643,12 +667,12 @@ def numbers():
 
     saves, slows = [], []
     for q in PAIR:
-        default, naive = decode(q, THREADS[-1], FREQS[-1]), decode(q, 1, FREQS[-1])
+        reference, naive = decode(q, THREADS[-1], FREQS[-1]), decode(q, 1, FREQS[-1])
         best_config = min(configs(q), key=lambda c: decode(q, *c)['total_joules'])
         best = decode(q, *best_config)
         put(f'best-{q}', f'{best_config[0]} thread{"s" * (best_config[0] > 1)} at {best_config[1] / 1000:.1f}~GHz')
-        saves.append(-change(best['total_joules'], default['total_joules']))
-        slows.append(change(best['seconds'], default['seconds']))
+        saves.append(-change(best['total_joules'], reference['total_joules']))
+        slows.append(change(best['seconds'], reference['seconds']))
         put(f'save-{q}', f'{saves[-1]:.0f}')
         put(f'slow-{q}', f'{slows[-1]:.0f}')
         put(f'save1-{q}', f'{-change(best["total_joules"], naive["total_joules"]):.0f}')
@@ -679,5 +703,5 @@ def numbers():
 
 if __name__ == '__main__':
     for job in [fig_layout, fig_pareto, fig_composition, fig_cycles, fig_roofline, fig_attribution, fig_dvfs, fig_energy, fig_threads,
-                tab_per_token, tab_configs, tab_rails, numbers]:
+                tab_per_token, tab_configs, tab_rails, tab_idle_sensitivity, numbers]:
         job()
