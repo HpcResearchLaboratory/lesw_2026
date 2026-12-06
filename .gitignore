@@ -7,10 +7,14 @@ vendor/llama.cpp/build/
 failed_attempts.md
 paper_framing.md
 paper_structure.md
-results/
+results/baseline/
+results/dvfs/
+results/thread_dvfs/
+results/optimized/
+results/sweep.log
+*.data
 patches/
 doc/figures/.venv/
-doc/figures/src/
 *.aux
 *.bbl
 *.blg
@@ -19,7 +23,8 @@ doc/figures/src/
 *.fls
 *.fdb_latexmk
 *.synctex.gz
-src/*.pdf
+doc/src/*.pdf
+__pycache__/
 
 *.aux
 *.lof

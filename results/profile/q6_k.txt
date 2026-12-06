@@ -1,0 +1,20 @@
+    83.33%  [.] ggml_gemv_q6_K_8x4_q8_K
+     7.71%  [.] ggml_gemm_q6_K_8x4_q8_K
+     2.26%  [.] repack_q6_K_to_q6_K_8_bl(ggml_tensor*, int, void const*, unsigned long)
+     1.35%  [.] ggml_vec_dot_f32
+     0.69%  [.] ggml_compute_forward_flash_attn_ext_f16_one_chunk(ggml_compute_params const*, ggml_tensor*, int, int, long, long, float*, long)
+     0.32%  [.] ggml_vec_dot_f16_f32
+     0.21%  [.] memcpy@plt
+     0.19%  [.] llama_vocab::impl::~impl()
+     0.17%  [k] __pi_clear_page
+     0.17%  [.] llama_vocab::impl::load(llama_model_loader&, LLM_KV const&)
+     0.16%  [.] std::_Hashtable<std::pair<std::basic_string_view<char, std::char_traits<char> >, std::basic_string_view<char, std::char_traits<char> > >, std::pair<std::pair<std::basic_string_view<char, std::char_traits<char> >, std::basic_string_view<char, std::char_traits<char> > > const, int>, std::allocator<std::pair<std::pair<std::basic_string_view<char, std::char_traits<char> >, std::basic_string_view<char, std::char_traits<char> > > const, int> >, std::__detail::_Select1st, std::equal_to<std::pair<std::basic_string_view<char, std::char_traits<char> >, std::basic_string_view<char, std::char_traits<char> > > >, llama_vocab::impl::pair_hash, std::__detail::_Mod_range_hashing, std::__detail::_Default_ranged_hash, std::__detail::_Prime_rehash_policy, std::__detail::_Hashtable_traits<true, false, true> >::_M_find_before_node(unsigned long, std::pair<std::basic_string_view<char, std::char_traits<char> >, std::basic_string_view<char, std::char_traits<char> > > const&, unsigned long) const [clone .isra.0]
+     0.16%  [.] 0x00000000000a340c
+     0.14%  [.] 0x0000000000093948
+     0.14%  [k] _raw_spin_unlock_irqrestore
+     0.13%  [.] 0x00000000000a3404
+     0.12%  [.] 0x00000000000a3408
+     0.12%  [.] 0x00000000000a3410
+     0.11%  [.] 0x00000000001439e0
+     0.08%  [k] el0_da
+     0.07%  [.] ggml_quantize_mat_q8_K_4x4

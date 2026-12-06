@@ -1,0 +1,10 @@
+# started on Fri Dec  4 20:58:16 2026
+
+55326380860,,cpu-cycles,26350089639,100.00,2.100,GHz
+144871646834,,instructions,26350089639,100.00,2.62,insn per cycle
+,,,,,0.06,stalled cycles per insn
+1236434230,,stalled-cycles-frontend,26350089639,100.00,2.23,frontend cycles idle
+9087669375,,stalled-cycles-backend,26350089639,100.00,16.43,backend cycles idle
+637170936,,L1-dcache-load-misses,26350089639,100.00,,
+1499338731,,LLC-load-misses,26350089639,100.00,,
+26350089639,,task-clock,26350089639,100.00,0.995,CPUs utilized
