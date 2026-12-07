@@ -55,6 +55,8 @@ We apply a profiling-guided workflow that pairs ARM hardware counters with energ
 
 The paper makes three contributions. First, it shows how to measure where the time and energy of inference go on a Raspberry Pi~5 using only on-board sensors: the processor's hardware counters and the power readings of the board's PMIC, taken in the same run. Second, it shows that the bit width of a quantization format is a poor predictor of its cost. The counters indicate that every decoded token reads roughly the whole model from DRAM, but the nominally 3-bit model executes \val{q3-inst-more}\% more instructions than the 4-bit one and uses \val{q3-energy-more}\% more energy per token. Third, it shows that the clock and the number of threads, not only the format, set the energy per token: for Q4\_K\_M and Q8\_0, the best measured setting used \val{save-lo}--\val{save-hi}\% less energy than four threads at the nominal 2.4~GHz, and which setting is best depends on whether idle power is counted.
 
+The rest of the paper is organized as follows. Section~\ref{sec:background} reviews how decoding uses the memory hierarchy, how \texttt{ggml} stores quantized weights, how the clock and the number of threads change energy, and the closest related studies. Section~\ref{sec:methodology} describes the measurement workflow, the platform, the protocol, and the four experiments. Section~\ref{sec:results} follows the cost of a token from the bytes it moves to the configuration that minimizes its energy, and discusses the limits of these results. Section~\ref{sec:conclusion} concludes.
+
 %% ====================================================================
 \section{Background and Related Work}
 \label{sec:background}
