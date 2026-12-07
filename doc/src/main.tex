@@ -70,7 +70,7 @@ A decoder-only transformer generates text one token at a time. After the prompt 
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{fig_layout.pdf}
-    \caption{Layout of 256 weights in each block format of \texttt{ggml}.}
+    \caption{Bytes per 256 weights in each block format of \texttt{ggml}.}
     \label{fig:layout}
 \end{figure}
 
@@ -178,12 +178,33 @@ Linux \texttt{perf stat} counts the events in Table~\ref{tab:events} for the ben
     \end{tabular}
 \end{table}
 
-The PMIC sampler reads current and voltage through the VideoCore firmware command \texttt{pmic\_read\_adc}. It sends the command to \texttt{/dev/vcio\_gencmd} as a mailbox property request (tag \texttt{0x00030080}) and parses the 26 lines of text that the firmware returns. Back-to-back requests yield approximately \val{rate} samples per second, each timestamped at the request midpoint. The sampler used approximately \val{sampler-cpu}\% of a core in a separate idle test. The energy of rail $r$ over a run is the trapezoidal integral of $P_r = I_r V_r$ from command start to exit,
+The PMIC sampler reads current and voltage through the VideoCore firmware command \texttt{pmic\_read\_adc}. It sends the command to \texttt{/dev/vcio\_gencmd} through the mailbox property buffer in Table~\ref{tab:mailbox} and parses the returned text. Back-to-back requests yield approximately \val{rate} samples per second, each timestamped at the request midpoint. The sampler used approximately \val{sampler-cpu}\% of a core in a separate idle test. The energy of rail $r$ over a run is the trapezoidal integral of $P_r = I_r V_r$ from command start to exit,
 \begin{equation}
     E_r = \sum_{i} \frac{P_r(t_i) + P_r(t_{i+1})}{2}\,(t_{i+1}-t_i),
 \end{equation}
 with the first and last samples extended to the run boundaries.
 
+\begin{table}[t]
+    \centering
+    \caption{Mailbox property buffer of one PMIC reading}
+    \label{tab:mailbox}
+    \footnotesize
+    \setlength{\tabcolsep}{4pt}
+    \begin{tabular}{rll}
+        \toprule
+        \textbf{Offset} & \textbf{Request} & \textbf{Response} \\
+        \midrule
+        0 & buffer size, 4124 & unchanged \\
+        4 & 0, process request & \texttt{0x80000000}, success \\
+        8 & tag \texttt{0x00030080} & unchanged \\
+        12 & value buffer size, 4100 & unchanged \\
+        16 & 0, request & $2^{31}$ + response length \\
+        20 & 0 & firmware error code \\
+        24 & \texttt{pmic\_read\_adc} & 26 lines of text \\
+        4120 & end tag, 0 & unchanged \\
+        \bottomrule
+    \end{tabular}
+\end{table}
 \begin{table}[t]
     \centering
     \caption{PMIC rails at idle and while decoding Q4\_K\_M on one core}
@@ -301,7 +322,7 @@ The counters suggest two execution regimes at 2.4~GHz on one core. The k-quants 
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{fig_roofline.pdf}
-    \caption{Roofline of single-thread decoding.}
+    \caption{Roofline of single-thread decoding at 2.4~GHz. The hollow point is Q8\_0 at 1.5~GHz.}
     \label{fig:roofline}
 \end{figure}
 
@@ -317,17 +338,17 @@ Fig.~\ref{fig:roofline} shows a cycle-normalized comparison. Its sloped lines us
     \label{fig:attribution}
 \end{figure}
 
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=\textwidth]{fig_dvfs.pdf}
+    \caption{Time and energy per token at each clock on one core.}
+    \label{fig:dvfs}
+\end{figure*}
+
 Fig.~\ref{fig:attribution} attributes sampled L1D refills to functions, with the GEMV kernels shaded by block format as in Fig.~\ref{fig:composition}. The GEMV kernels, which stream the weights, account for \val{gemv-lo}--\val{gemv-hi}\% of the samples, and the prefill kernels and the one-time repacking of the weights for most of the rest. The largest sampled shares occur in the weight-processing kernels. The profile also shows how refills are distributed among the kernels used by Q3\_K\_L. Its 3-bit tensors, the reason for choosing the format, cause only \val{q3k-share}\% of its refills, against \val{q3q6-share}\% for the Q6\_K output projection alone, and their kernel is the generic \texttt{ggml\_vec\_dot\_q3\_K\_q8\_K} rather than a repacked GEMV. Beyond such kernel gaps, this work evaluates the levers that require no change to the code: the clock and the number of threads.
 
 \subsection{Frequency Scaling}
 \label{sec:dvfs}
-
-\begin{figure*}[t]
-    \centering
-    \includegraphics[width=\textwidth]{fig_dvfs.pdf}
-    \caption{Energy and time per token from 2.4 to 1.5~GHz on one core. Labels give the clock in GHz.}
-    \label{fig:dvfs}
-\end{figure*}
 
 \begin{table*}[t]
     \centering
@@ -370,7 +391,7 @@ The other rails draw \val{otherw-lo}--\val{otherw-hi}~W whatever the clock and t
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{fig_threads.pdf}
-    \caption{Total energy and time per token with 1, 2, and 4 threads.}
+    \caption{Time and total energy per token with 1, 2, and 4 threads.}
     \label{fig:threads}
 \end{figure}
 
@@ -382,7 +403,7 @@ The effect of additional threads on time and energy depends on the format (Fig.~
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{fig_pareto.pdf}
-    \caption{All \val{configs} measured configurations and their Pareto front (gray line). Q3\_K\_L and Q6\_K were measured with one thread only. Ref. marks four threads at nominal 2.4~GHz; rings mark the lowest-energy configuration of Q4\_K\_M and Q8\_0, labeled with its energy change from that reference.}
+    \caption{All \val{configs} measured configurations and their Pareto front (black line). Q3\_K\_L and Q6\_K were measured with one thread only.}
     \label{fig:pareto}
 \end{figure}
 

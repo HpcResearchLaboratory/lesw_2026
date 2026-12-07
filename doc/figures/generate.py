@@ -2,6 +2,7 @@
 """Paper figures (PDF) and tables (LaTeX) from results/. Run: uv run generate.py"""
 
 import csv
+import math
 import re
 from functools import cache
 from pathlib import Path
@@ -31,20 +32,19 @@ INK, MUTED, GRID, AXIS = '#191919', '#666666', '#e7e7e7', '#c2c2c2'
 COLOR = {'q4_k_m': '#257de0', 'q8_0': '#ec4647', 'q3_k_l': '#00b894', 'q6_k': '#f2a600'}
 STALLED, UNSTALLED = '#5c5c5c', '#d4d4d4'
 RAMP = {3: '#84b9f3', 4: '#519ced', 5: '#257de0', 6: '#1b64be', 8: '#0f4a96'}
+# Bytes per 256 weights; scales combine the FP16 super-block scale(s) and the sub-block scales.
 LAYOUT = {
-    'Q3_K': [('plane', 32), ('codes', 64), ('scales', 12), ('scale', 2)],
-    'Q4_K': [('scale', 4), ('scales', 12), ('codes', 128)],
-    'Q5_K': [('scale', 4), ('scales', 12), ('plane', 32), ('codes', 128)],
-    'Q6_K': [('codes', 128), ('plane', 64), ('scales', 16), ('scale', 2)],
-    'Q8_0': [('scale', 2), ('codes', 32)] * 8,
+    'Q3_K': {'codes': 64, 'plane': 32, 'scales': 14},
+    'Q4_K': {'codes': 128, 'scales': 16},
+    'Q5_K': {'codes': 128, 'plane': 32, 'scales': 16},
+    'Q6_K': {'codes': 128, 'plane': 64, 'scales': 18},
+    'Q8_0': {'codes': 256, 'scales': 16},
 }
-PARTS = {'codes': ('#257de0', 'codes'), 'plane': ('#84b9f3', 'high-bit plane'),
-         'scales': ('#c2c2c2', 'sub-block scales'), 'scale': ('#191919', 'FP16 scale')}
+PARTS = {'codes': ('#257de0', 'codes'), 'plane': ('#84b9f3', 'high-bit plane'), 'scales': ('#c2c2c2', 'scales')}
 COLUMN = 252 / 72.27  # IEEEtran \columnwidth; figures are included at 1:1 scale
 TEXT = 516 / 72.27  # IEEEtran \textwidth
 SMALL = 7.5  # in-plot annotations
 CORE, DRAM, OTHER = '#1b64be', '#84b9f3', '#c2c2c2'
-MARKERS = {1: 'o', 2: 's', 4: '^'}
 
 plt.rcParams.update({
     'font.family': 'STIXGeneral',
@@ -189,18 +189,14 @@ def ink(kind):
     return INK if BITS[kind] <= 4 else 'white'
 
 
-def thread_handles():
-    return [Line2D([], [], color=MUTED, marker=MARKERS[t], lw=0, markersize=5, label=f'{t} thread{"s" * (t > 1)}')
-            for t in THREADS]
-
-
 def fig_layout():
     fig, ax = plt.subplots(figsize=(COLUMN, 1.75))
     for i, (kind, parts) in enumerate(reversed(LAYOUT.items())):
         left = 0
-        for part, size in parts:
-            ax.barh(i, size, left=left, height=0.62, color=PARTS[part][0], edgecolor='white', linewidth=0.5)
-            left += size
+        for part, (color, _) in PARTS.items():
+            if size := parts.get(part, 0):
+                ax.barh(i, size, left=left, height=0.6, color=color, edgecolor='white', linewidth=0.8)
+                left += size
         ax.text(left + 5, i, f'{left * 8 / 256:.2f} bits/weight', va='center', fontsize=SMALL, color=MUTED)
     ax.set_yticks(range(len(LAYOUT)), list(reversed(LAYOUT)))
     ax.set_xlabel('Bytes per 256 weights')
@@ -209,8 +205,8 @@ def fig_layout():
     ax.grid(axis='y', visible=False)
     ax.tick_params(axis='y', length=0)
     ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=c) for c, _ in PARTS.values()],
-              labels=[n for _, n in PARTS.values()], loc='lower left', ncol=4, bbox_to_anchor=(-0.02, 1.0),
-              handlelength=1, columnspacing=0.9, handletextpad=0.4)
+              labels=[n for _, n in PARTS.values()], loc='lower left', ncol=3, bbox_to_anchor=(-0.02, 1.0),
+              handlelength=1, columnspacing=1.2, handletextpad=0.4)
     save(fig, 'fig_layout')
 
 
@@ -262,39 +258,42 @@ def attainable(mhz):
 def fig_roofline():
     fig, ax = plt.subplots(figsize=(COLUMN, 2.05))
     xmin, xmax = 0.1, 4
-    ridges = []
-    for mhz, ls, shade in [(FREQS[-1], '-', INK), (FREQS[0], '--', MUTED)]:
-        bytes_per_cycle = attainable(mhz) / (mhz * 1e6)
-        ridges.append(DECODE_WIDTH / bytes_per_cycle)
-        ax.plot([xmin, ridges[-1]], [xmin * bytes_per_cycle, DECODE_WIDTH], ls=ls, color=shade, lw=1, zorder=1)
-    ax.plot([min(ridges), xmax], [DECODE_WIDTH] * 2, color=INK, lw=1, zorder=1)
-    ax.text(xmax / 1.04, DECODE_WIDTH * 1.05, 'decode width', ha='right', va='bottom', fontsize=8)
-    offsets = {'q3_k_l': (6, 0, 'left'), 'q4_k_m': (-6, -2, 'right'), 'q6_k': (5, 8, 'left'), 'q8_0': (7, -7, 'left')}
-    for q in QUANTS:
-        hi, lo = decode(q, 1, FREQS[-1]), decode(q, 1, FREQS[0])
-        points = [(d['instructions'] / d['dram_bytes'], d['ipc']) for d in (hi, lo)]
-        ax.plot(*zip(*points), color=COLOR[q], lw=0.8, zorder=2)
-        # 2.4 GHz as a ring, 1.5 GHz as a dot drawn over it: a point that does not move reads as a bullseye.
-        ax.plot(*points[0], 'o', color=COLOR[q], markerfacecolor='white', markeredgewidth=1.1, markersize=7.5,
-                zorder=3)
-        ax.plot(*points[1], 'o', color=COLOR[q], markeredgecolor='white', markeredgewidth=0.5, markersize=4.5,
-                zorder=4)
-        dx, dy, ha = offsets[q]
-        ax.annotate(label(q), points[0], xytext=(dx, dy), textcoords='offset points', ha=ha, va='center',
-                    fontsize=8)
-    handles = [Line2D([], [], color=INK, lw=1, marker='o', markerfacecolor='white', markeredgewidth=1.1,
-                      markersize=7, label='2.4 GHz'),
-               Line2D([], [], color=MUTED, lw=1, ls='--', marker='o', markersize=4.5, label='1.5 GHz')]
-    ax.legend(handles=handles, loc='lower right', handlelength=2.4)
     ax.set_xscale('log')
     ax.set_yscale('log')
     ax.set_xlim(xmin, xmax)
     ax.set_ylim(0.5, 6)
+    # One roof per clock, labeled on its slope; the 1.5 GHz roof is drawn light because only Q8_0 is shown there.
+    roofs = []
+    for mhz, shade, x, dy, va in [(FREQS[0], AXIS, 0.105, 3, 'bottom'), (FREQS[-1], INK, 0.13, -3, 'top')]:
+        per_cycle = attainable(mhz) / (mhz * 1e6)
+        ridge = DECODE_WIDTH / per_cycle
+        ax.plot([xmin, ridge, xmax], [xmin * per_cycle, DECODE_WIDTH, DECODE_WIDTH], color=shade, lw=1, zorder=1)
+        text = ax.annotate(f'{mhz / 1000:.1f} GHz', (x, x * per_cycle), xytext=(0, dy), textcoords='offset points',
+                           ha='left', va=va, fontsize=SMALL, color=MUTED, rotation_mode='anchor')
+        roofs.append((text, per_cycle))
+    ax.text(xmax / 1.04, DECODE_WIDTH * 1.05, 'decode width', ha='right', va='bottom', fontsize=SMALL, color=MUTED)
+    offsets = {'q3_k_l': (6, 0, 'left'), 'q4_k_m': (-6, 0, 'right'), 'q6_k': (0, 8, 'center'), 'q8_0': (6, -4, 'left')}
+    for q in QUANTS:
+        d = decode(q, 1, FREQS[-1])
+        point = (d['instructions'] / d['dram_bytes'], d['ipc'])
+        ax.plot(*point, 'o', color=COLOR[q], markersize=6, markeredgecolor='white', markeredgewidth=0.6, zorder=3)
+        dx, dy, ha = offsets[q]
+        ax.annotate(label(q), point, xytext=(dx, dy), textcoords='offset points', ha=ha, va='center', fontsize=8)
+    d = decode('q8_0', 1, FREQS[0])
+    point = (d['instructions'] / d['dram_bytes'], d['ipc'])
+    ax.plot(*point, 'o', markerfacecolor='white', markeredgecolor=COLOR['q8_0'], markeredgewidth=1.1, markersize=5.5,
+            zorder=3)
+    ax.annotate('1.5 GHz', point, xytext=(6, 4), textcoords='offset points', ha='left', va='center', fontsize=SMALL,
+                color=MUTED)
     ax.set_xlabel('Instructions per DRAM byte')
     ax.set_ylabel('Instructions per cycle')
     ax.set_yticks([0.5, 1, 2, 4], ['0.5', '1', '2', '4'])
     ax.set_xticks([0.1, 0.2, 0.5, 1, 2, 4], ['0.1', '0.2', '0.5', '1', '2', '4'])
     ax.minorticks_off()
+    fig.canvas.draw()  # final axes geometry, needed to align the roof labels with their slopes
+    for text, per_cycle in roofs:
+        (x0, y0), (x1, y1) = ax.transData.transform([(0.2, 0.2 * per_cycle), (0.4, 0.4 * per_cycle)])
+        text.set_rotation(math.degrees(math.atan2(y1 - y0, x1 - x0)))
     save(fig, 'fig_roofline')
 
 
@@ -332,95 +331,78 @@ def fig_attribution():
 
 
 def fig_dvfs():
-    fig, axes = plt.subplots(1, 2, figsize=(TEXT, 2.4), sharex=True, sharey=True)
-    clock_labels = {
-        'q3_k_l': {mhz: (0, -5, 'center', 'top') for mhz in FREQS},
-        'q8_0': {2400: (-5, 0, 'right', 'center'), 2100: (5, 0, 'left', 'center'),
-                 1800: (-5, 0, 'right', 'center'), 1500: (5, 0, 'left', 'center')},
-    }
-    top = 0
-    for ax, key, title in [(axes[0], 'joules', 'VDD_CORE rail'), (axes[1], 'total_joules', 'All PMIC rails')]:
+    fig, axes = plt.subplots(1, 3, figsize=(TEXT, 2.0), sharex=True)
+    ghz = [mhz / 1000 for mhz in FREQS]
+    data = {key: {q: [1e3 * decode(q, 1, mhz)[key] for mhz in FREQS] for q in QUANTS}
+            for key in ('seconds', 'joules', 'total_joules')}
+    energy_top = 1.08 * max(max(v) for key in ('joules', 'total_joules') for v in data[key].values())
+    panels = [('seconds', 'Time per token (ms)', 1.1 * max(max(v) for v in data['seconds'].values())),
+              ('joules', 'VDD_CORE energy per token (mJ)', energy_top),
+              ('total_joules', 'Total energy per token (mJ)', energy_top)]
+    for ax, (key, title, top) in zip(axes, panels):
         for q in QUANTS:
-            points = [decode(q, 1, mhz) for mhz in FREQS]
-            xs = [1e3 * d['seconds'] for d in points]
-            ys = [1e3 * d[key] for d in points]
-            ax.plot(xs, ys, '-o', color=COLOR[q], markeredgecolor='white', markeredgewidth=0.6, label=label(q))
-            top = max(top, *ys)
-            if q in clock_labels:
-                for mhz, xv, yv in zip(FREQS, xs, ys):
-                    dx, dy, ha, va = clock_labels[q][mhz]
-                    ax.annotate(f'{mhz / 1000:.1f}', (xv, yv), xytext=(dx, dy), textcoords='offset points',
-                                fontsize=SMALL, color=MUTED, ha=ha, va=va)
-        ax.text(0.01, 0.97, title, transform=ax.transAxes, ha='left', va='top',
-                bbox=dict(facecolor='white', edgecolor='none', pad=1))
-        ax.set_xlabel('Time per token (ms)')
-    axes[0].set_ylim(0, top * 1.1)
-    axes[0].set_xlim(90, 330)
-    axes[0].set_ylabel('Energy per token (mJ)')
-    axes[0].legend(loc='lower right', ncol=2, handlelength=1.6)
+            ax.plot(ghz, data[key][q], '-o', color=COLOR[q], markersize=4, markeredgecolor='white',
+                    markeredgewidth=0.5, label=label(q))
+        ax.set_ylim(0, top)
+        ax.set_title(title, loc='left')
+        ax.set_xticks(ghz, [f'{g:.1f}' for g in ghz])
+        ax.set_xlim(1.4, 2.5)
+    fig.supxlabel('Clock (GHz)', fontsize=8.5)
+    fig.legend(*axes[0].get_legend_handles_labels(), loc='outside upper center', ncol=4, handlelength=1.6)
     save(fig, 'fig_dvfs')
 
 
 def fig_threads():
-    fig, axes = plt.subplots(1, 2, figsize=(COLUMN, 2.0), sharex=True, sharey=True)
-    for ax, q in zip(axes, PAIR):
-        for mhz in (FREQS[-1], FREQS[0]):
-            points = [decode(q, t, mhz) for t in THREADS]
-            xs = [1e3 * d['seconds'] for d in points]
-            ys = [1e3 * d['total_joules'] for d in points]
-            ax.plot(xs, ys, color=COLOR[q], lw=1, zorder=2)
-            for t, xv, yv in zip(THREADS, xs, ys):
-                ax.plot(xv, yv, MARKERS[t], color=COLOR[q], markerfacecolor=COLOR[q] if mhz == FREQS[0] else 'white',
-                        markeredgewidth=1, markersize=5.5, zorder=3)
-        ax.set_title(label(q), loc='left')
-        ax.set_xlabel('Time per token (ms)')
-    clocks = [Line2D([], [], color=MUTED, lw=1, marker='o', markersize=5, label='1.5 GHz'),
-              Line2D([], [], color=MUTED, lw=1, marker='o', markerfacecolor='white', markersize=5, label='2.4 GHz')]
-    axes[0].legend(handles=clocks, loc='lower right', handlelength=1.6)
-    axes[1].legend(handles=thread_handles(), loc='lower right', handletextpad=0.3)
-    axes[0].set_ylabel('Total energy per token (mJ)')
-    axes[0].set_ylim(0, None)
+    fig, axes = plt.subplots(2, 2, figsize=(COLUMN, 2.7), sharex=True, sharey='row')
+    rows = [('seconds', 'Time (ms)'), ('total_joules', 'Energy (mJ)')]
+    for col, q in enumerate(PAIR):
+        for row, (key, _) in enumerate(rows):
+            ax = axes[row, col]
+            for mhz in (FREQS[-1], FREQS[0]):
+                ys = [1e3 * decode(q, t, mhz)[key] for t in THREADS]
+                face = COLOR[q] if mhz == FREQS[-1] else 'white'
+                ax.plot(range(len(THREADS)), ys, '-o', color=COLOR[q], markerfacecolor=face, markeredgewidth=1,
+                        markersize=4.5, lw=1.2)
+                if (row, col) == (1, 0):  # the clocks are labeled once, where their lines are far apart
+                    above = mhz == FREQS[-1]
+                    ax.annotate(f'{mhz / 1000:.1f} GHz', (1, ys[1]), xytext=(0, 5 if above else -5),
+                                textcoords='offset points', ha='center', va='bottom' if above else 'top',
+                                fontsize=SMALL, color=MUTED)
+        axes[0, col].set_title(label(q), loc='left')
+        axes[1, col].set_xticks(range(len(THREADS)), [str(t) for t in THREADS])
+        axes[1, col].set_xlabel('Threads')
+        axes[1, col].set_xlim(-0.3, len(THREADS) - 0.7)
+    for row, (key, ylabel) in enumerate(rows):
+        top = max(1e3 * decode(q, t, mhz)[key] for q in PAIR for t in THREADS for mhz in (FREQS[0], FREQS[-1]))
+        axes[row, 0].set_ylim(0, 1.12 * top)
+        axes[row, 0].set_ylabel(ylabel)
     save(fig, 'fig_threads')
 
 
 def fig_pareto():
-    fig, ax = plt.subplots(figsize=(COLUMN, 2.3))
-    xmax = 330
+    fig, ax = plt.subplots(figsize=(COLUMN, 2.15))
 
     def xy(d):
         return 1e3 * d['seconds'], 1e3 * d['total_joules']
 
     points = [(q, c, decode(q, *c)) for q in QUANTS for c in configs(q)]
     for q, c, d in points:
-        ax.plot(*xy(d), MARKERS[c[0]], color=COLOR[q], markersize=5.5, markeredgecolor='white', markeredgewidth=0.5,
-                zorder=3)
+        ax.plot(*xy(d), 'o', color=COLOR[q], markersize=5, markeredgecolor='white', markeredgewidth=0.5, zorder=3)
     front, best = [], float('inf')
     for q, c, d in sorted(points, key=lambda p: p[2]['seconds']):
         if d['total_joules'] < best:
             best = d['total_joules']
             front.append(xy(d))
-    front.append((xmax, front[-1][1]))  # no configuration lies below the lowest-energy point
-    ax.step(*zip(*front), where='post', color=AXIS, lw=0.9, zorder=2)
-    # Ring the lowest-energy configuration of each format and label its change from the reference
-    # (four threads, nominal 2.4 GHz) of the same format.
-    for q, (dx, dy, ha, va) in zip(PAIR, [(-5, -5, 'right', 'top'), (8, 0, 'left', 'center')]):
-        ref = decode(q, THREADS[-1], FREQS[-1])
-        low = min((decode(q, *c) for c in configs(q)), key=lambda d: d['total_joules'])
-        ax.plot(*xy(low), 'o', markersize=10, markerfacecolor='none', markeredgecolor=INK, markeredgewidth=0.8,
-                zorder=4)
-        ax.annotate('ref.', xy(ref), xytext=(0, 6), textcoords='offset points', ha='center', va='bottom',
-                    fontsize=SMALL, color=MUTED)
-        saving = f'{change(low["total_joules"], ref["total_joules"]):.0f}%'.replace('-', '\N{MINUS SIGN}')
-        ax.annotate(saving, xy(low), xytext=(dx, dy), textcoords='offset points', ha=ha, va=va, fontsize=SMALL)
-    # Legend above the axes; handles ordered column-major so formats fill the first row and threads the second.
-    formats = [Line2D([], [], color=COLOR[q], marker='o', lw=0, markersize=5, label=label(q)) for q in QUANTS]
-    blank = Line2D([], [], lw=0, label=' ')
-    order = [h for pair in zip(formats, thread_handles() + [blank]) for h in pair]
-    ax.legend(handles=order, loc='lower left', ncol=4, bbox_to_anchor=(-0.02, 1.0), handletextpad=0.3,
-              columnspacing=0.9)
+    ax.plot(*zip(*front), color=INK, lw=0.8, zorder=2)
+    q, c, d = min(points, key=lambda p: p[2]['total_joules'])
+    ax.annotate(f'{label(q)}, {c[0]} threads, {c[1] / 1000:.1f} GHz', xy(d), xytext=(7, -7),
+                textcoords='offset points', ha='left', va='top', fontsize=SMALL)
+    handles = [Line2D([], [], color=COLOR[q], marker='o', lw=0, markersize=5, label=label(q)) for q in QUANTS]
+    ax.legend(handles=handles, loc='lower left', ncol=4, bbox_to_anchor=(-0.02, 1.0), handletextpad=0.3,
+              columnspacing=1.0)
     ax.set_xlabel('Time per token (ms)')
     ax.set_ylabel('Total energy per token (mJ)')
-    ax.set_xlim(60, xmax)
+    ax.set_xlim(60, 330)
     ax.set_ylim(250, 1050)
     save(fig, 'fig_pareto')
 
