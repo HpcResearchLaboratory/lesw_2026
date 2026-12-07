@@ -2,7 +2,7 @@ build/
 CLAUDE.md
 paper_readings.md
 references.md
-papers/
+/papers/
 vendor/llama.cpp/build/
 failed_attempts.md
 paper_framing.md

@@ -19,6 +19,7 @@ RESULTS = HERE.parent.parent / 'results'
 QUANTS = ['q3_k_l', 'q4_k_m', 'q6_k', 'q8_0']
 PAIR = ['q4_k_m', 'q8_0']
 FREQS = [1500, 1800, 2100, 2400]
+IDLE_MHZ = 1500  # clock pinned by bench/validate.sh for the idle measurements
 THREADS = [1, 2, 4]
 SHORT, LONG = 16, 80
 LINE_BYTES = 64
@@ -498,7 +499,8 @@ def tab_rails():
 def tab_idle_sensitivity():
     idle, _ = idle_rails()
     idle_watts = sum(idle.values())
-    mhz = FREQS[0]
+    mhz = IDLE_MHZ
+    assert mhz in FREQS, f'idle clock {mhz} MHz not in sweep'
     lines = []
     for q, threads in [('q4_k_m', 1), ('q4_k_m', 2), ('q4_k_m', 4), ('q8_0', 1)]:
         point = decode(q, threads, mhz)
