@@ -110,7 +110,7 @@ Hardware performance counters are the standard instrument for explaining perform
         Dolz et al.~\cite{dolz2023} & Jetson boards & ResNet-50 convolutions & INA3221, 10~Hz & algorithm, power mode & no \\
         Chen et al.~\cite{chen2024} & Neoverse N2 server & Qwen 1.8B & not measured & compiler, kernels & no \\
         \midrule
-        This work & RPi~5 & Llama~3.2~1B, 4 formats & PMIC rails, 45~Hz & format, frequency, threads & yes \\
+        This work & RPi~5 & Llama~3.2~1B, 4 formats & PMIC rails, \val{rate}~Hz & format, frequency, threads & yes \\
         \bottomrule
     \end{tabular}
 \end{table*}
@@ -142,11 +142,11 @@ Our methodology follows the profiling-guided loop of \emph{DoD}: measure where t
         \begin{scope}[on background layer]
             \node[draw=black!45, dashed, rounded corners=2pt, fit=(pmu)(sampler)(stats), inner sep=5pt] (turd) {};
         \end{scope}
-        \node[lab, anchor=south west, font=\scriptsize\itshape] at (turd.north west) {Measurement workflow};
-        \draw[arrow] (work) -- node[lab, right, pos=0.35] {PMU counters} (pmu);
+        \node[lab, anchor=south, font=\scriptsize\itshape] at (turd.north) {Measurement workflow};
+        \draw[arrow] (work) -- node[lab, left, pos=0.35] {PMU counters} (pmu);
         \draw[arrow, {Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (fw) -- node[lab, right, pos=0.35] {mailbox} (sampler);
         \draw[arrow] (pmu.south) |- node[lab, pos=0.3, left] {totals} (stats.west);
-        \draw[arrow] (sampler.south) |- node[lab, pos=0.3, right] {$I$, $V$ at ${\approx}$\val{rate}~Hz} (stats.east);
+        \draw[arrow] (sampler.south) |- node[lab, pos=0.3, right, align=left] {$I$, $V$\\${\approx}$\val{rate}~Hz} (stats.east);
     \end{tikzpicture}
     \caption{Collection of PMU counters and PMIC rail readings during the same run.}
     \label{fig:turd}
@@ -178,33 +178,11 @@ Linux \texttt{perf stat} counts the events in Table~\ref{tab:events} for the ben
     \end{tabular}
 \end{table}
 
-The PMIC sampler reads current and voltage through the VideoCore firmware command \texttt{pmic\_read\_adc}. It sends the command to \texttt{/dev/vcio\_gencmd} through the mailbox property buffer in Table~\ref{tab:mailbox} and parses the returned text. Back-to-back requests yield approximately \val{rate} samples per second, each timestamped at the request midpoint. The sampler used approximately \val{sampler-cpu}\% of a core in a separate idle test. The energy of rail $r$ over a run is the trapezoidal integral of $P_r = I_r V_r$ from command start to exit,
+The PMIC sampler reads current and voltage through the VideoCore firmware command \texttt{pmic\_read\_adc}. It sends the command to \texttt{/dev/vcio\_gencmd} as a mailbox property request (tag \texttt{0x00030080}) and parses the 26 lines of text that the firmware returns. Back-to-back requests yield approximately \val{rate} samples per second, each timestamped at the request midpoint. The sampler used approximately \val{sampler-cpu}\% of a core in a separate idle test. The energy of rail $r$ over a run is the trapezoidal integral of $P_r = I_r V_r$ from command start to exit,
 \begin{equation}
     E_r = \sum_{i} \frac{P_r(t_i) + P_r(t_{i+1})}{2}\,(t_{i+1}-t_i),
 \end{equation}
 with the first and last samples extended to the run boundaries.
-
-\begin{table}[t]
-    \centering
-    \caption{Mailbox property buffer of one PMIC reading}
-    \label{tab:mailbox}
-    \footnotesize
-    \setlength{\tabcolsep}{4pt}
-    \begin{tabular}{rll}
-        \toprule
-        \textbf{Offset} & \textbf{Request} & \textbf{Response} \\
-        \midrule
-        0 & buffer size, 4124 & unchanged \\
-        4 & 0, process request & \texttt{0x80000000}, success \\
-        8 & tag \texttt{0x00030080} & unchanged \\
-        12 & value buffer size, 4100 & unchanged \\
-        16 & 0, request & $2^{31}$ + response length \\
-        20 & 0 & firmware error code \\
-        24 & \texttt{pmic\_read\_adc} & 26 lines of text \\
-        4120 & end tag, 0 & unchanged \\
-        \bottomrule
-    \end{tabular}
-\end{table}
 
 \begin{table}[t]
     \centering
@@ -347,7 +325,7 @@ Fig.~\ref{fig:attribution} attributes sampled L1D refills to functions, with the
 \begin{figure*}[t]
     \centering
     \includegraphics[width=\textwidth]{fig_dvfs.pdf}
-    \caption{Energy and time per token from 2.4 to 1.5~GHz on one core.}
+    \caption{Energy and time per token from 2.4 to 1.5~GHz on one core. Labels give the clock in GHz.}
     \label{fig:dvfs}
 \end{figure*}
 
@@ -404,7 +382,7 @@ The effect of additional threads on time and energy depends on the format (Fig.~
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{fig_pareto.pdf}
-    \caption{All \val{configs} measured configurations and their Pareto front (dashed). Q3\_K\_L and Q6\_K were measured with one thread only. Ref. marks four threads at nominal 2.4~GHz.}
+    \caption{All \val{configs} measured configurations and their Pareto front (gray line). Q3\_K\_L and Q6\_K were measured with one thread only. Ref. marks four threads at nominal 2.4~GHz; rings mark the lowest-energy configuration of Q4\_K\_M and Q8\_0, labeled with its energy change from that reference.}
     \label{fig:pareto}
 \end{figure}
 
