@@ -34,7 +34,7 @@ pablo.hugen@inf.ufrgs.br, crbobsin@inf.ufrgs.br, carro@inf.ufrgs.br}}
 \maketitle
 
 \begin{abstract}
-Energy can constrain large language model (LLM) inference on embedded devices. We pair ARM performance monitoring unit counters with current and voltage readings from the power-management IC (PMIC) of a Raspberry Pi~5 at approximately \val{rate} PMIC samples per second. We apply this workflow to \texttt{llama.cpp} running Llama~3.2~1B in four quantization formats. Estimated DRAM reads per decoded token tracked the stored weight volume. At 2.4~GHz with one thread, the mixed-precision Q3\_K\_L variant used \val{q3-energy-more}\% more energy per token than Q4\_K\_M and retired more instructions per weight despite its smaller footprint. The counter profiles suggest different instruction and memory throughput limits across formats. With one thread, lowering the target clock from 2.4 to 1.5~GHz reduced core-rail energy per token by up to \val{csave-hi}\% and energy across the monitored rails by \val{tsave-lo}--\val{tsave-hi}\%. The lowest-energy configurations observed for Q4\_K\_M and Q8\_0 used \val{save-lo}--\val{save-hi}\% less energy per token across those rails than the four-thread, nominal 2.4~GHz reference on this passively cooled board.
+Energy can constrain large language model (LLM) inference on embedded devices. We pair ARM performance monitoring unit counters with current and voltage readings from the power-management IC (PMIC) of a Raspberry Pi~5 at about \val{rate} samples per second. We apply this workflow to \texttt{llama.cpp} running Llama~3.2~1B in four quantization formats. Estimated DRAM reads per decoded token tracked the stored weight volume. At 2.4~GHz with one thread, the mixed-precision Q3\_K\_L used \val{q3-energy-more}\% more energy per token than Q4\_K\_M and retired more instructions per weight despite its smaller footprint. Core-rail power barely changed with the share of stalled cycles, so for Q8\_0, waiting for memory cost an estimated \val{stalldram-q8_0} times the energy of the DRAM rails. With one thread, lowering the clock from 2.4 to 1.5~GHz reduced core-rail energy per token by up to \val{csave-hi}\% and energy across the monitored rails by \val{tsave-lo}--\val{tsave-hi}\%. Relative to the default of four threads at 2.4~GHz, the lowest-energy configurations for Q4\_K\_M and Q8\_0 used \val{save-lo}--\val{save-hi}\% less energy per token across those rails, almost entirely on the core rail.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -53,7 +53,7 @@ These studies share a methodological blind spot. They measure energy with extern
 
 We apply a profiling-guided workflow that pairs ARM hardware counters with energy readings on a Raspberry Pi~5. The workflow follows the same-run benchmarking approach of \emph{turd}~\cite{turd}. The archived sweep uses Linux \texttt{perf stat} for the counters and a Python sampler for the PMIC. We apply the workflow to \texttt{llama.cpp}~\cite{llamacpp} running Llama~3.2~1B~\cite{llama32card} in four quantization formats. Data-Oriented Design (DOD)~\cite{acton2014, fabian2018} motivates analyzing a format through the bytes it moves and the instructions needed to unpack them.
 
-The paper makes three contributions. First, it shows how to measure where the time and energy of inference go on a Raspberry Pi~5 using only on-board sensors: the processor's hardware counters and the power readings of the board's PMIC, taken in the same run. Second, it shows that the bit width of a quantization format is a poor predictor of its cost. The counters indicate that every decoded token reads roughly the whole model from DRAM, but the nominally 3-bit model executes \val{q3-inst-more}\% more instructions than the 4-bit one and uses \val{q3-energy-more}\% more energy per token. Third, it shows that the clock and the number of threads, not only the format, set the energy per token: for Q4\_K\_M and Q8\_0, the best measured setting used \val{save-lo}--\val{save-hi}\% less energy than four threads at the nominal 2.4~GHz, and which setting is best depends on whether idle power is counted.
+The paper makes three contributions. First, it shows how to measure where the time and energy of inference go on a Raspberry Pi~5 using only on-board sensors: the processor's hardware counters and the power readings of the board's PMIC, taken in the same run. Second, it shows that the bit width of a quantization format is a poor predictor of its cost. The counters indicate that every decoded token reads roughly the whole model from DRAM, but the nominally 3-bit model executes \val{q3-inst-more}\% more instructions than the 4-bit one and uses \val{q3-energy-more}\% more energy per token. Third, it shows that the clock and the number of threads, not only the format, set the energy per token: for Q4\_K\_M and Q8\_0, the best setting used \val{save-lo}--\val{save-hi}\% less energy than the default of four threads at 2.4~GHz, and which setting is best depends on whether idle power is counted.
 
 The rest of the paper is organized as follows. Section~\ref{sec:background} reviews how decoding uses the memory hierarchy, how \texttt{ggml} stores quantized weights, how the clock and the number of threads change energy, and the closest related studies. Section~\ref{sec:methodology} describes the measurement workflow, the platform, the protocol, and the four experiments. Section~\ref{sec:results} follows the cost of a token from the bytes it moves to the configuration that minimizes its energy, and discusses the limits of these results. Section~\ref{sec:conclusion} concludes.
 
@@ -282,7 +282,7 @@ We conducted four experiments, with \val{runs} measured runs in total. The first
 \section{Results and Discussion}
 \label{sec:results}
 
-This section follows the chain from a model file to the energy of a token: what each token moves through the memory hierarchy (Section~\ref{sec:streaming}), how fast the core turns those bytes into a token (Sections~\ref{sec:regime}--\ref{sec:attribution}), how the clock, the rest of the board, and threads shape its energy (Sections~\ref{sec:dvfs}--\ref{sec:threads}), and the configuration that follows (Section~\ref{sec:policy}). Section~\ref{sec:discussion} discusses the scope of these results.
+This section follows the chain from a model file to the energy of a token: what each token moves through the memory hierarchy (Section~\ref{sec:streaming}), how fast the core turns those bytes into a token (Sections~\ref{sec:regime}--\ref{sec:attribution}), how the clock, the rest of the board, and threads shape its energy (Sections~\ref{sec:dvfs}--\ref{sec:threads}), and the energy before and after the changes that follow (Section~\ref{sec:policy}). Section~\ref{sec:discussion} discusses the scope of these results.
 
 \subsection{DRAM Read Traffic per Decoded Token}
 \label{sec:streaming}
@@ -379,13 +379,15 @@ The board, however, does not see the same saving. Summed over all PMIC rails, en
 \begin{figure}[t]
     \centering
     \includegraphics[width=\columnwidth]{fig_energy.pdf}
-    \caption{Energy per token by rail at 2.4 and 1.5~GHz on one core.}
+    \caption{Energy per token by rail at 2.4 and 1.5~GHz on one core. The hatched part of VDD\_CORE is its share of back-end stall cycles.}
     \label{fig:energy}
 \end{figure}
 
 Fig.~\ref{fig:energy} splits decode energy into the core rail, the two DRAM rails, and the other rails. The core rail dominates, with \val{coreshare-lo}--\val{coreshare-hi}\% of the total, and the DRAM rails take only \val{dramshare-lo}--\val{dramshare-hi}\%. A least-squares fit over the 16 single-thread configurations, $E_{\text{DRAM}} = a\,B + P_0\,t$ for $B$ bytes read in time $t$, gives $a = \val{dram-pj}$~pJ per byte (\val{dram-pjbit}~pJ/bit) and $P_0 = \val{dram-mw}$~mW, with $R^2 = \val{dram-r2}$. This access energy covers only the DRAM device; the memory controller and PHY are powered from the SoC rails. At fixed time, the fitted per-byte term assigns \val{dram-halve}~mJ per token to the difference in stored weight volume between Q8\_0 and Q4\_K\_M.
 
-The other rails draw \val{otherw-lo}--\val{otherw-hi}~W whatever the clock and the format, as Table~\ref{tab:rails} shows. This background is invisible to core-level telemetry, and to an external meter it is indistinguishable from the workload. In the energy roofline of Choi et al.~\cite{choi2013}, it is the constant-power term, and on this board, the term is large. Its energy grows with the time per token, so it absorbs most of what the lower clock saves on the core rail: the other rails consume \val{other24-lo}--\val{other24-hi}\% of the total at 2.4~GHz and \val{other15-lo}--\val{other15-hi}\% at 1.5~GHz. Minimizing energy per token therefore requires lowering the energy per cycle and the time per token together. The lower clock achieves the first; threads can achieve the second.
+The counters show what the core rail pays for. Its power barely depends on how often the core stalls: at 2.4~GHz with one thread, Q6\_K stalls in \val{stall-q6_k}\% of its cycles and Q8\_0 in \val{stall-q8_0}\%, yet both draw \val{pw-q8_0}~W, and at 1.5~GHz, Q8\_0 draws more than Q6\_K, \val{pw15-q8_0} against \val{pw15-q6_k}~W. A stalled cycle thus costs about as much energy as a busy one, and the share of stalled cycles estimates the share of core energy spent waiting, hatched in Fig.~\ref{fig:energy}. For Q8\_0 at 2.4~GHz, waiting costs about \val{stallmj-q8_0}~mJ per token, \val{stalldram-q8_0} times the energy of the DRAM rails that deliver the bytes: moving the bytes is cheap, but waiting for them is not. The estimate assumes equal power in every cycle, and the energy it assigns to waiting includes the shared cache and SoC logic that the core rail also supplies.
+
+The other rails draw \val{otherw-lo}--\val{otherw-hi}~W whatever the clock and the format, as Table~\ref{tab:rails} shows. This background is invisible to core-level telemetry, and to an external meter it is indistinguishable from the workload. In the energy roofline of Choi et al.~\cite{choi2013}, it is the constant-power term, and on this board, the term is large. Little of it can be switched off: at idle, the wireless module draws \val{idle-wifi}~W and the HDMI interface \val{idle-hdmi}~W, while the remaining rails feed the rest of the SoC and the system and I/O supplies. Disabling peripherals would thus move the results only part of the way toward the idle-subtracted energies of Section~\ref{sec:discussion}, which bound the effect. The energy of the background grows with the time per token, so it absorbs most of what the lower clock saves on the core rail: the other rails consume \val{other24-lo}--\val{other24-hi}\% of the total at 2.4~GHz and \val{other15-lo}--\val{other15-hi}\% at 1.5~GHz. Minimizing energy per token therefore requires lowering the energy per cycle and the time per token together. The lower clock achieves the first; threads can achieve the second.
 
 \subsection{Thread Scaling}
 \label{sec:threads}
@@ -399,7 +401,7 @@ The other rails draw \val{otherw-lo}--\val{otherw-hi}~W whatever the clock and t
 
 The effect of additional threads on time and energy depends on the format (Fig.~\ref{fig:threads}). At 1.5~GHz, Q4\_K\_M decodes \val{speedup2-1500-q4_k_m} times faster with two threads than with one, and \val{speedup4-1500-q4_k_m} times faster with four. The core rail draws more power, but total energy per token falls by \val{q4-tsave}\%, because the other rails accumulate their background over fewer milliseconds. With four threads, Q4\_K\_M appears limited by memory bandwidth: back-end stalls rise to \val{stall4-1500-q4_k_m}--\val{stall4-2400-q4_k_m}\% of the cycles and the estimated DRAM bandwidth to \val{bw4-1500-q4_k_m}--\val{bw4-2400-q4_k_m}~GB/s, close to the maximum observed at each clock. At 2.4~GHz, two threads already come close to it and the board throttles, so four threads are barely faster than two. Q8\_0, in contrast, appears memory bound already with a single thread. Extra threads leave its bandwidth unchanged and only add stalled cycles: with four threads at 2.4~GHz, it decodes \val{q8-t4-slower}\% slower and consumes \val{q8-t4-more}\% more energy per token than with one. Threads and the clock thus act on different terms of the energy of a token, which motivates the heuristic of Sec.~\ref{sec:policy}.
 
-\subsection{Choosing a Configuration}
+\subsection{Closing the Loop}
 \label{sec:policy}
 
 \begin{figure}[t]
@@ -409,9 +411,30 @@ The effect of additional threads on time and energy depends on the format (Fig.~
     \label{fig:pareto}
 \end{figure}
 
-The measurements suggest a configuration heuristic: add threads while their throughput benefit justifies their energy cost, then compare the available clocks. The lowest mean energy across the monitored rails was observed with \val{best-q4_k_m} for Q4\_K\_M and \val{best-q8_0} for Q8\_0. Relative to the experimental reference of four threads at nominal 2.4~GHz, the configurations reduced that energy by \val{save-q4_k_m}\% and \val{save-q8_0}\%, with \val{slow-q4_k_m}\% and \val{slow-q8_0}\% longer times per token, respectively. The reference fixed the requested clock and thread count and was subject to thermal throttling. The heuristic was derived from the measured configurations and awaits independent validation.
+\begin{table}[t]
+    \centering
+    \caption{Energy per token before and after the changes. The first row of each format is the default, four threads at 2.4~GHz, and the last has the lowest energy. Parentheses give the core energy of back-end stall cycles.}
+    \label{tab:before_after}
+    \footnotesize
+    \setlength{\tabcolsep}{4pt}
+    \begin{tabular}{rrrrrrrr}
+        \toprule
+        & & & & \multicolumn{4}{c}{\textbf{Energy per token (mJ)}} \\
+        \cmidrule(lr){5-8}
+        \textbf{Threads} & \textbf{GHz} & \textbf{ms} & \textbf{Stalls (\%)} & \textbf{Core} & \textbf{DRAM} & \textbf{Other} & \textbf{Total} \\
+        \midrule
+        \data{tab_before_after}
+        \bottomrule
+    \end{tabular}
+\end{table}
 
-Fig.~\ref{fig:pareto} plots the means of the \val{configs} measured configurations. Its Pareto front contains Q4\_K\_M with two or four threads. At 1.5~GHz the four-thread configuration had the lowest mean energy across the monitored rails, \val{best-mj}~mJ per token, at \val{best-ms}~ms per token (\val{best-tps} tokens/s). The energy means of the two- and four-thread Q4\_K\_M configurations are close relative to their standard errors (Table~\ref{tab:idle_sensitivity}). The Pareto front covers the sampled configurations, with energy and latency as its objectives. Output quality was outside the measurement protocol.
+The loop of Section~\ref{sec:methodology} starts from the configuration that a user gets out of the box. By default, \texttt{llama.cpp} starts one thread per physical core, and the \texttt{ondemand} governor of Raspberry Pi OS raises the clock to its maximum under load. Four threads at 2.4~GHz approximate this default, and Table~\ref{tab:before_after} follows the energy of a token from there.
+
+For Q8\_0, the counters point to the waste. In the default configuration, \val{stall4-2400-q8_0}\% of the cycles are back-end stalls, and by the estimate of Section~\ref{sec:energy}, \val{ref-stallmj-q8_0} of the \val{ref-mj-q8_0}~mJ of a token pay for cores waiting for memory. Removing the three extra threads, which only add stalled cycles (Section~\ref{sec:threads}), reduces the energy per token by \val{t1save-q8_0}\% and the time by \val{t1fast-q8_0}\%. Lowering the clock to 1.5~GHz then makes each remaining wait cheaper, for a total saving of \val{save-q8_0}\% at \val{slow-q8_0}\% more time per token. The core rail accounts for the whole saving: its energy falls by \val{dcore-q8_0}~mJ, while the DRAM rails change by \val{ddram-q8_0}~mJ, since every configuration reads the same bytes, and the other rails grow by \val{dother-q8_0}~mJ with the longer time. For Q4\_K\_M, the clock is the lever: four threads at 1.5~GHz save \val{save-q4_k_m}\% at \val{slow-q4_k_m}\% more time, and the core rail again accounts for the saving, \val{dcore-q4_k_m}~mJ.
+
+Both cases follow one heuristic: add threads while they shorten the token more than they raise its energy, then compare the available clocks. The default was subject to thermal throttling, and the heuristic was derived from the measured configurations and awaits independent validation.
+
+Fig.~\ref{fig:pareto} places these configurations among all \val{configs} measured. Its Pareto front contains Q4\_K\_M with two or four threads. At 1.5~GHz the four-thread configuration had the lowest mean energy across the monitored rails, \val{best-mj}~mJ per token, at \val{best-ms}~ms per token (\val{best-tps} tokens/s). The energy means of the two- and four-thread Q4\_K\_M configurations are close relative to their standard errors (Table~\ref{tab:idle_sensitivity}). The Pareto front covers the sampled configurations, with energy and latency as its objectives. Output quality was outside the measurement protocol.
 
 \subsection{Discussion and Limitations}
 \label{sec:discussion}
@@ -447,9 +470,9 @@ The study also has limits. It covers one model, one engine version, and one boar
 
 Combining PMU counts with on-board PMIC telemetry relates the instruction and memory behavior of LLM decoding to energy across the monitored rails. On a Raspberry Pi~5 running Llama~3.2~1B, estimated DRAM read volume per token tracked the stored weight volume, and the quantization recipes had distinct instruction costs and execution profiles.
 
-Lowering the clock saved up to \val{csave-hi}\% of core-rail energy and \val{tsave-lo}--\val{tsave-hi}\% across the monitored rails with one thread. For Q4\_K\_M and Q8\_0, the best measured settings under the rail-sum objective saved \val{save-lo}--\val{save-hi}\% per token relative to the four-thread, nominal 2.4~GHz experimental reference. The idle-subtracted analysis shows that the preferred setting can depend on how background power is accounted for.
+Read together, the counters and the rails locate the waste. A stalled core drew about as much power as a busy one, so with the default of four threads at 2.4~GHz, cycles spent waiting for memory took an estimated \val{ref-stallshare-q8_0}\% of the energy of a Q8\_0 token, against \val{ref-dramshare-q8_0}\% for the DRAM rails. Fewer threads or a lower clock cut that waste: for Q4\_K\_M and Q8\_0, the best measured settings under the rail-sum objective saved \val{save-lo}--\val{save-hi}\% per token, almost entirely on the core rail, at \val{slow-lo}--\val{slow-hi}\% more time per token. With one thread, lowering the clock alone saved up to \val{csave-hi}\% of core-rail energy and \val{tsave-lo}--\val{tsave-hi}\% across the monitored rails. The idle-subtracted analysis shows that the preferred setting can depend on how background power is accounted for.
 
-Future work includes cross-checking rail telemetry with reference instrumentation, testing the configuration heuristic on additional formats and models, and evaluating prefill and decode separately. The measurement scripts, raw data, and figure and table generators accompany the paper.
+Future work includes applying the same loop to changes in the code, such as repacked kernels for the tensors that lack them, choosing the operating point separately for prefill and decode, cross-checking rail telemetry with reference instrumentation, and testing the configuration heuristic on additional formats and models. The measurement scripts, raw data, and figure and table generators accompany the paper.
 
 \bibliographystyle{IEEEtran}
 \bibliography{references}

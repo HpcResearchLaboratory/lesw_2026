@@ -72,6 +72,7 @@ plt.rcParams.update({
     'ytick.major.width': 0.6,
     'lines.linewidth': 1.4,
     'lines.markersize': 4.5,
+    'hatch.linewidth': 0.6,
     # Fixed figure size (no tight crop) so every PDF is exactly COLUMN wide.
     'figure.constrained_layout.use': True,
     'figure.constrained_layout.h_pad': 0.02,
@@ -425,17 +426,24 @@ def dram_fit():
 
 
 def fig_energy():
-    fig, ax = plt.subplots(figsize=(COLUMN, 2.0))
-    parts = [('joules', CORE, 'VDD_CORE'), ('dram_joules', DRAM, 'DRAM'), ('other_joules', OTHER, 'other rails')]
+    fig, ax = plt.subplots(figsize=(COLUMN, 2.15))
+    # Core-rail power barely depends on the stall share, so core energy is split in proportion to stalled cycles.
+    parts = [
+        ('VDD_CORE, stalled cycles', lambda d: d['joules'] * d['stall'],
+         dict(facecolor=CORE, hatch='////', hatchcolor='white')),
+        ('VDD_CORE, other cycles', lambda d: d['joules'] * (1 - d['stall']), dict(facecolor=CORE)),
+        ('DRAM', lambda d: d['dram_joules'], dict(facecolor=DRAM)),
+        ('other rails', lambda d: d['other_joules'], dict(facecolor=OTHER)),
+    ]
     top = 0
     for i, q in enumerate(QUANTS):
         for offset, mhz in [(-0.19, 2400), (0.19, 1500)]:
             d = decode(q, 1, mhz)
             bottom = 0
-            for key, color, _ in parts:
-                ax.bar(i + offset, 1e3 * d[key], bottom=bottom, width=0.34, color=color, edgecolor='white',
-                       linewidth=0.8)
-                bottom += 1e3 * d[key]
+            for _, value, style in parts:
+                ax.bar(i + offset, 1e3 * value(d), bottom=bottom, width=0.34, edgecolor='white', linewidth=0.8,
+                       **style)
+                bottom += 1e3 * value(d)
             ax.text(i + offset, bottom + 10, f'{bottom:.0f}', ha='center', va='bottom', fontsize=SMALL)
             ax.text(i + offset, -15, f'{mhz / 1000:.1f}', ha='center', va='top', fontsize=SMALL, color=MUTED)
             top = max(top, bottom)
@@ -444,8 +452,9 @@ def fig_energy():
     ax.set_ylabel('Energy per token (mJ)')
     ax.set_ylim(0, top * 1.15)
     ax.grid(axis='x', visible=False)
-    ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, color=c) for _, c, _ in parts], labels=[n for _, _, n in parts],
-              loc='lower left', ncol=3, bbox_to_anchor=(-0.02, 1.0), handlelength=1, columnspacing=1.2)
+    ax.legend(handles=[plt.Rectangle((0, 0), 1, 1, edgecolor='white', linewidth=0, **style) for _, _, style in parts],
+              labels=[name for name, _, _ in parts], loc='lower left', ncol=2, bbox_to_anchor=(-0.02, 1.0),
+              handlelength=1.4, handleheight=1.0, columnspacing=1.2)
     save(fig, 'fig_energy')
 
 
@@ -545,6 +554,33 @@ def throttled(d, config):
     return d['ghz'] < 0.99 * config[1] / 1000
 
 
+def path(q):
+    """Configurations from the default (one thread per core, top clock) to the lowest-energy one: threads, then clock."""
+    default = (THREADS[-1], FREQS[-1])
+    best = min(configs(q), key=lambda c: decode(q, *c)['total_joules'])
+    steps = [default]
+    if best[0] != default[0]:
+        steps.append((best[0], default[1]))
+    if best[1] != default[1]:
+        steps.append(best)
+    return steps
+
+
+def tab_before_after():
+    lines = []
+    for q in reversed(PAIR):  # Q8_0 first: the text follows its two steps
+        lines.append(rf'\multicolumn{{8}}{{l}}{{\textit{{{tex(q)}}}}} \\')
+        for c in path(q):
+            d = decode(q, *c)
+            core = 1e3 * d['joules']
+            cells = [f'{c[0]}', f'{c[1] / 1000:.1f}', f'{1e3 * d["seconds"]:.0f}', f'{100 * d["stall"]:.0f}',
+                     f'{core:.0f} ({core * d["stall"]:.0f})', f'{1e3 * d["dram_joules"]:.0f}',
+                     f'{1e3 * d["other_joules"]:.0f}', f'{1e3 * d["total_joules"]:.0f}']
+            lines.append(' & '.join(cells) + r' \\')
+        lines.append(r'\midrule')
+    write('tab_before_after', '\n'.join(lines[:-1]) + '\n')
+
+
 def tab_configs():
     lines = []
     for q in QUANTS:
@@ -617,6 +653,8 @@ def numbers():
     rails, _ = idle_rails()
     put('idle-total', f'{sum(rails.values()):.2f}')
     put('idle-other', f'{sum(w for r, w in rails.items() if not r.startswith(("VDD", "DDR"))):.2f}')
+    put('idle-wifi', f'{rails["3V7_WL_SW"]:.2f}')
+    put('idle-hdmi', f'{rails["HDMI"]:.2f}')
     idle, cpu = validation()
     put('idle-b2b', f'{idle["b2b"]:.3f}')
     put('idle-1hz', f'{idle["1hz"]:.3f}')
@@ -638,6 +676,8 @@ def numbers():
         put(f'ipc15-{q}', f'{low[q]["ipc"]:.2f}')
         put(f'ms-{q}', f'{1e3 * d["seconds"]:.0f}')
         put(f'total-{q}', f'{1e3 * d["total_joules"]:.0f}')
+        put(f'pw-{q}', f'{d["watts"]:.2f}')
+        put(f'pw15-{q}', f'{low[q]["watts"]:.2f}')
     put_span('ipw', [top[q]['instructions'] / params[q] for q in kquants], 2)
     put_span('kipc', [top[q]['ipc'] for q in kquants], 1)
     put_span('kstall', [100 * top[q]['stall'] for q in kquants])
@@ -688,6 +728,24 @@ def numbers():
     put('dram-mw', f'{watts * 1e3:.0f}')
     put('dram-r2', f'{r2:.2f}')
     put('dram-halve', f'{per_byte * (weights("q8_0") - weights("q4_k_m")) * 1e3:.0f}')
+    # Core energy of stalled cycles, estimated as the stalled share of the core-rail energy.
+    q8 = top['q8_0']
+    put('stallmj-q8_0', f'{1e3 * q8["joules"] * q8["stall"]:.0f}')
+    put('stalldram-q8_0', f'{q8["joules"] * q8["stall"] / q8["dram_joules"]:.1f}')
+
+    # Before and after: from the default configuration to the lowest-energy one (tab_before_after).
+    for q in PAIR:
+        default, best = (decode(q, *c) for c in (path(q)[0], path(q)[-1]))
+        put(f'ref-mj-{q}', f'{1e3 * default["total_joules"]:.0f}')
+        put(f'ref-stallmj-{q}', f'{1e3 * default["joules"] * default["stall"]:.0f}')
+        put(f'ref-stallshare-{q}', f'{100 * default["joules"] * default["stall"] / default["total_joules"]:.0f}')
+        put(f'ref-dramshare-{q}', f'{100 * default["dram_joules"] / default["total_joules"]:.0f}')
+        put(f'dcore-{q}', f'{1e3 * (default["joules"] - best["joules"]):.0f}')
+        put(f'ddram-{q}', f'{1e3 * abs(best["dram_joules"] - default["dram_joules"]):.0f}')
+        put(f'dother-{q}', f'{1e3 * (best["other_joules"] - default["other_joules"]):.0f}')
+    default, fewer = (decode('q8_0', *c) for c in path('q8_0')[:2])
+    put('t1save-q8_0', f'{-change(fewer["total_joules"], default["total_joules"]):.0f}')
+    put('t1fast-q8_0', f'{-change(fewer["seconds"], default["seconds"]):.0f}')
 
     saves, slows = [], []
     for q in PAIR:
@@ -727,5 +785,5 @@ def numbers():
 
 if __name__ == '__main__':
     for job in [fig_layout, fig_pareto, fig_composition, fig_cycles, fig_roofline, fig_attribution, fig_dvfs, fig_energy, fig_threads,
-                tab_per_token, tab_configs, tab_rails, tab_idle_sensitivity, numbers]:
+                tab_per_token, tab_configs, tab_rails, tab_idle_sensitivity, tab_before_after, numbers]:
         job()
