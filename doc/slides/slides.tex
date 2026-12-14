@@ -3,7 +3,6 @@
 \usepackage{lmodern}
 \usepackage{booktabs}
 \usepackage{multirow}
-\usepackage{appendixnumberbeamer}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta, fit, backgrounds}
 
@@ -49,9 +48,9 @@
 \begin{frame}{Quantization saves energy, but not monotonically}
   \begin{itemize}
     \item FP16 to 3 bits: up to 79\% less energy per token on a Raspberry Pi~4 \src{Husom et al., 2025}
-    \item Yet some 3-bit models cost more than 4-bit ones, and nobody explained why
+    \item Yet some 3-bit models cost more than 4-bit ones, and the mechanism was not identified
     \item Power meters show \emph{how much} energy a run used; PMU counters show \emph{why}
-    \item No study of LLMs on embedded devices combines the two
+    \item No study of LLMs on embedded devices that we know of combines the two
   \end{itemize}
 \end{frame}
 
@@ -70,35 +69,39 @@
     \draw[arr] (r.north) to[bend left=18] (m.west);
   \end{tikzpicture}
 
-  \vspace{5mm}
+  \vspace{4mm}
   PMU counters and PMIC rail power, recorded in the same run
+
+  \vspace{2mm}
+  DOD view: a quantization format is a data layout that costs\\
+  the bytes it moves and the instructions to unpack them
 \end{frame}
 
 \begin{frame}{Counters and energy in the same run}
   \begin{columns}[c]
-    \column{0.42\textwidth}
+    \column{0.47\textwidth}
       \centering
       \begin{tikzpicture}[
-          font=\scriptsize,
-          box/.style={draw=black, align=center, inner sep=3pt, minimum height=9mm, minimum width=23mm},
-          arrow/.style={-{Stealth[length=1.6mm]}},
-          lab/.style={font=\tiny}]
-        \node[box, fill=black!7] (work) at (0, 2.6) {workload\\cores $0..t{-}1$};
-        \node[box, fill=black!7] (fw) at (3.1, 2.6) {PMIC, via the\\VideoCore firmware};
-        \node[box] (pmu) at (0, 1.1) {counter\\reader};
-        \node[box] (sampler) at (3.1, 1.1) {sampler\\core 3};
-        \node[box] (stats) at (1.55, -0.25) {integration,\\statistics};
+          font=\footnotesize,
+          box/.style={draw=black, align=center, inner sep=3pt, minimum height=10mm, minimum width=24mm},
+          arrow/.style={-{Stealth[length=1.8mm]}},
+          lab/.style={font=\scriptsize}]
+        \node[box, fill=black!7] (work) at (0, 2.8) {workload\\cores $0..t{-}1$};
+        \node[box, fill=black!7] (fw) at (3.4, 2.8) {PMIC\\via firmware};
+        \node[box] (pmu) at (0, 1.2) {counter\\reader};
+        \node[box] (sampler) at (3.4, 1.2) {sampler\\core 3};
+        \node[box] (stats) at (1.7, -0.3) {integration,\\statistics};
         \begin{scope}[on background layer]
           \node[draw=black!50, dashed, fit=(pmu)(sampler)(stats), inner sep=5pt] {};
         \end{scope}
         \draw[arrow] (work) -- node[lab, left, pos=0.4] {PMU} (pmu);
-        \draw[arrow, {Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (fw) -- node[lab, right, pos=0.4] {mailbox} (sampler);
+        \draw[arrow, {Stealth[length=1.8mm]}-{Stealth[length=1.8mm]}] (fw) -- node[lab, right, pos=0.4] {mailbox} (sampler);
         \draw[arrow] (pmu.south) |- node[lab, pos=0.3, left] {totals} (stats.west);
         \draw[arrow] (sampler.south) |- node[lab, pos=0.3, right, align=left] {$I$, $V$\\${\approx}\,$\val{rate}~Hz} (stats.east);
       \end{tikzpicture}
-    \column{0.56\textwidth}
+    \column{0.51\textwidth}
       \begin{itemize}
-        \item \texttt{perf stat}: cycles, instructions, back-end stalls, LLC read misses ($\times$ 64~B = DRAM reads)
+        \item \texttt{perf stat}: cycles, instructions, back-end stalls, LLC read misses ($\times$ 64~B $\approx$ DRAM reads)
         \item PMIC: current and voltage of 12 rails, \val{rate} samples/s
         \item Rails grouped as VDD\_CORE, DRAM, and other
       \end{itemize}
@@ -108,23 +111,47 @@
 \begin{frame}{Setup}
   \begin{itemize}
     \item Raspberry Pi~5: 4$\times$ Cortex-A76 at 1.5--2.4~GHz, 4~GB LPDDR4X (17.1~GB/s), passive cooling
-    \item \texttt{llama.cpp}, Llama~3.2~1B Instruct in \QthreeKL, \QfourKM, \QsixK, \Qeight
+    \item \texttt{llama.cpp}, Llama~3.2~1B Instruct in four formats:
+      \begin{itemize}
+        \item \Qeight: 8-bit codes, one scale per 32 weights
+        \item k-quants (\QsixK, \QfourKM, \QthreeKL): 3--6-bit codes, some split into bit planes,
+              with a scale per sub-block of 16 or 32 weights
+        \item Suffixes \_M and \_L: recipes that keep sensitive tensors at more bits
+      \end{itemize}
     \item Cost per token $= \bigl(m(80) - m(16)\bigr) / 64$: removes start-up, loading, and prefill; 3 runs each
     \item 4 formats $\times$ 4 clocks on one core, plus \QfourKM{} and \Qeight{} with 1, 2, 4 threads at 1.5 and 2.4~GHz:
           \val{configs} configurations, \val{runs} runs
   \end{itemize}
 \end{frame}
 
-\begin{frame}{Fewer bits do not mean lower cost}
+\begin{frame}{Block formats: codes, bit planes, and scales}
   \begin{columns}[c]
     \column{0.56\textwidth}
-      \includegraphics[width=\linewidth]{fig_cycles.pdf}
+      \includegraphics[width=\linewidth]{fig_layout.pdf}
     \column{0.42\textwidth}
       \begin{itemize}
+        \item \Qeight: 8-bit codes go straight into the dot-product instruction
+        \item Q5\_K and Q6\_K split each code into 4 bits and a high-bit plane; Q3\_K into 2 bits and a 1-bit mask
+        \item Fewer bits move fewer bytes, but take more instructions to rebuild each weight
+      \end{itemize}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Fewer bits do not mean lower cost}
+  \begin{columns}[c]
+    \column{0.5\textwidth}
+      \includegraphics[width=\linewidth]{fig_cycles.pdf}
+    \column{0.48\textwidth}
+      \small
+      \begin{itemize}
         \item Every token reads the whole model from DRAM (+\val{excess-lo}--\val{excess-hi}\%)
-        \item \QthreeKL{} vs.\ \QfourKM: 9.4\% fewer bytes, but \alert{+\val{q3-inst-more}\% instructions} and
-              \alert{+\val{q3-energy-more}\% energy}
-        \item Unpacking bit planes costs \val{ipw-lo}--\val{ipw-hi} instructions per weight, against \val{ipw-q8_0} for \Qeight
+        \item Yet \Qeight, the largest file, is the fastest and uses the least energy on one core at every clock:
+              \val{ms-q8_0}~ms and \val{total-q8_0}~mJ per token, against \val{ms-q4_k_m}~ms and
+              \val{total-q4_k_m}~mJ for \QfourKM{} at 2.4~GHz
+        \item \QthreeKL{} is only 37\% 3-bit: 9.4\% fewer bytes than \QfourKM, but
+              \alert{+\val{q3-inst-more}\% instructions} and \alert{+\val{q3-energy-more}\% energy}
+        \item Unpacking k-quant codes and scales costs \val{ipw-lo}--\val{ipw-hi} instructions per weight,
+              against \val{ipw-q8_0} for \Qeight
       \end{itemize}
   \end{columns}
 \end{frame}
@@ -139,6 +166,8 @@
               \alert{instruction bound}
         \item \Qeight: IPC \val{ipc-q8_0}, \val{stall-q8_0}\% stalls, \val{bw-q8_0}~GB/s:
               \alert{memory bound}
+        \item At 1.5~GHz (hollow point), the IPC of \Qeight{} rises to \val{ipc15-q8_0}: memory delivers
+              more bytes per cycle
       \end{itemize}
   \end{columns}
 \end{frame}
@@ -149,9 +178,10 @@
       \includegraphics[width=\linewidth]{fig_energy.pdf}
     \column{0.42\textwidth}
       \begin{itemize}
-        \item A stalled core is not cheaper: at 2.4~GHz, \QsixK{} (\val{stall-q6_k}\% stalls) and \Qeight{}
-              (\val{stall-q8_0}\%) both draw \val{pw-q8_0}~W
-        \item \Qeight: about \val{stallmj-q8_0}~mJ per token spent waiting, \alert{\val{stalldram-q8_0}$\times$ the DRAM energy}
+        \item Core-rail power does not drop with stalls: at 2.4~GHz, \QsixK{} (\val{stall-q6_k}\% stalls) and
+              \Qeight{} (\val{stall-q8_0}\%) both draw \val{pw-q8_0}~W
+        \item \Qeight: an estimated \val{stallmj-q8_0}~mJ per token in stalled cycles,
+              \alert{\val{stalldram-q8_0}$\times$ the DRAM energy}
         \item DRAM: only \val{dramshare-lo}--\val{dramshare-hi}\% of the total
       \end{itemize}
   \end{columns}
@@ -182,38 +212,13 @@
   \end{columns}
 \end{frame}
 
-\begin{frame}{Before and after: \val{save-lo}--\val{save-hi}\% less energy}
-  \centering
-  \small
-  \setlength{\tabcolsep}{5pt}
-  \begin{tabular}{rrrrrrrr}
-    \toprule
-    & & & & \multicolumn{4}{c}{\textbf{Energy per token (mJ)}} \\
-    \cmidrule(lr){5-8}
-    \textbf{Threads} & \textbf{GHz} & \textbf{ms} & \textbf{Stalls (\%)} & \textbf{Core (stalled)} & \textbf{DRAM}
-      & \textbf{Other} & \textbf{Total} \\
-    \midrule
-    \data{tab_before_after}
-    \bottomrule
-  \end{tabular}
-
-  \vspace{3mm}
-  \raggedright
-  \normalsize
-  \begin{itemize}
-    \item \textbf{Measured} (default, 4 threads at 2.4~GHz): \val{stall4-2400-q8_0}\% of cycles stalled;
-          \val{ref-stallmj-q8_0} of \val{ref-mj-q8_0}~mJ spent waiting
-    \item \textbf{Changed}: 1 thread ($-$\val{t1save-q8_0}\%, and faster), then 1.5~GHz
-    \item \textbf{Result}: $-$\val{save-q8_0}\% energy, +\val{slow-q8_0}\% time; core $-$\val{dcore-q8_0}~mJ,
-          DRAM $-$\val{ddram-q8_0}~mJ (same bytes)
-  \end{itemize}
-\end{frame}
-
 \begin{frame}{Other rails: little can be switched off}
   \begin{columns}[c]
     \column{0.40\textwidth}
+      \small
       \begin{itemize}
-        \item \val{idle-other}~W at idle; only Wi-Fi (\val{idle-wifi}~W) and HDMI (\val{idle-hdmi}~W) can be turned off
+        \item \val{idle-other}~W at idle; Wi-Fi (\val{idle-wifi}~W) and HDMI (\val{idle-hdmi}~W) are the easy parts
+              to turn off, the rest feeds the SoC and system supplies
         \item Rail sum (nothing off) and above idle (everything off) bound every case
         \item \Qeight: same best setting in both. \QfourKM: 2 vs.\ 4 threads flips
       \end{itemize}
@@ -232,14 +237,43 @@
   \end{columns}
 \end{frame}
 
-\begin{frame}{Code changes tried so far (preliminary)}
+\begin{frame}{Before and after: \val{save-lo}--\val{save-hi}\% less energy}
+  \centering
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{rrrrrrrr}
+    \toprule
+    & & & & \multicolumn{4}{c}{\textbf{Energy per token (mJ)}} \\
+    \cmidrule(lr){5-8}
+    \textbf{Threads} & \textbf{GHz} & \textbf{ms} & \textbf{Stalls (\%)} & \textbf{Core (stalled)} & \textbf{DRAM}
+      & \textbf{Other} & \textbf{Total} \\
+    \midrule
+    \data{tab_before_after}
+    \bottomrule
+  \end{tabular}\\[1mm]
+  {\footnotesize\color{muted} Runs with 2 or 4 threads at 2.4~GHz throttle to \val{eff-lo}--\val{eff-hi}~GHz on this
+  passively cooled board.}
+
+  \vspace{2mm}
+  \raggedright
+  \normalsize
   \begin{itemize}
-    \item Software prefetch in the GEMV loop: +6\% time; the hardware prefetcher already streams the blocks
+    \item \textbf{Measured} (default, 4 threads at 2.4~GHz): \val{stall4-2400-q8_0}\% of cycles stalled;
+          an estimated \val{ref-stallmj-q8_0} of \val{ref-mj-q8_0}~mJ in stalled cycles
+    \item \textbf{Changed}: 1 thread ($-$\val{t1save-q8_0}\%, and faster), then 1.5~GHz
+    \item \textbf{Result}: $-$\val{save-q8_0}\% energy, +\val{slow-q8_0}\% time; core $-$\val{dcore-q8_0}~mJ,
+          DRAM $-$\val{ddram-q8_0}~mJ (same bytes)
+  \end{itemize}
+\end{frame}
+
+\begin{frame}{Layout tweaks did not help: k-quants are instruction bound}
+  \begin{itemize}
+    \item Software prefetch in the GEMV loop: slower; the hardware prefetcher already streams the blocks
     \item \texttt{MADV\_HUGEPAGE} on the model mapping: dTLB misses unchanged
-    \item Hot fields first in \texttt{block\_q6\_Kx8}: +9\% time; the kernel reads the scale \texttt{d} first
+    \item Hot fields first in \texttt{block\_q6\_Kx8}: slower; the kernel reads the scale \texttt{d} first
   \end{itemize}
   \vspace{2mm}
-  {\small\color{muted} Older protocol: memory pressure, no energy integration.}
+  {\small\color{muted} Preliminary: older protocol, with memory pressure and no energy integration.}
 \end{frame}
 
 \begin{frame}{Takeaways}
@@ -250,63 +284,14 @@
   \end{itemize}
 \end{frame}
 
-\begin{frame}{Next: change the code}
+\begin{frame}{Next steps}
   \begin{enumerate}
-    \item Layout ablation (\texttt{--no-repack}): same bits, different memory layout; under 1~h on the Pi
-    \item Per-phase operating point: fast clock for compute-bound prefill, slow for memory-bound decode
+    \item Layout ablation: with and without the weight repacking of \texttt{ggml} (\texttt{--no-repack});
+          same bits, different memory layout
+    \item Per-phase operating point: patch \texttt{llama.cpp} to run compute-bound prefill fast and
+          memory-bound decode slow
     \item Re-measure with Wi-Fi, Bluetooth, and HDMI off; check the PMIC against an external meter
   \end{enumerate}
-  \vspace{5mm}
-  \alert{Which code change should the final version use?}
-\end{frame}
-
-\appendix
-
-\begin{frame}{Backup: all configurations}
-  \begin{columns}[c]
-    \column{0.56\textwidth}
-      \includegraphics[width=\linewidth]{fig_pareto.pdf}
-    \column{0.42\textwidth}
-      \begin{itemize}
-        \item Lowest energy: \QfourKM, \val{best-q4_k_m}: \val{best-mj}~mJ, \val{best-ms}~ms per token
-        \item 2 and 4 threads tie within the standard error
-      \end{itemize}
-  \end{columns}
-\end{frame}
-
-\begin{frame}{Backup: model files mix formats}
-  \begin{columns}[c]
-    \column{0.56\textwidth}
-      \includegraphics[width=\linewidth]{fig_composition.pdf}
-    \column{0.42\textwidth}
-      \begin{itemize}
-        \item \QthreeKL{} holds only 37\% of its bytes in Q3\_K: 4.69 bits per weight
-        \item Q3\_K tensors use the generic \texttt{vec\_dot}, not a repacked GEMV
-      \end{itemize}
-  \end{columns}
-\end{frame}
-
-\begin{frame}{Backup: where the L1D refills come from}
-  \begin{columns}[c]
-    \column{0.56\textwidth}
-      \includegraphics[width=\linewidth]{fig_attribution.pdf}
-    \column{0.42\textwidth}
-      \begin{itemize}
-        \item GEMV kernels: \val{gemv-lo}--\val{gemv-hi}\% of sampled refills
-        \item \QthreeKL: \val{q3k-share}\% from its 3-bit tensors, \val{q3q6-share}\% from the Q6\_K output projection
-      \end{itemize}
-  \end{columns}
-\end{frame}
-
-\begin{frame}{Backup: limitations}
-  \begin{itemize}
-    \item One model, one \texttt{llama.cpp} version, one board
-    \item PMIC not checked against an external meter; excludes conversion losses and 5~V peripherals
-    \item DRAM traffic estimated from LLC read misses (reads only)
-    \item \val{rate} samples/s: per-token cost comes from 64-token differences
-    \item Lowest available clock: 1.5~GHz
-    \item The heuristic comes from the same data; output quality not measured
-  \end{itemize}
 \end{frame}
 
 \end{document}
