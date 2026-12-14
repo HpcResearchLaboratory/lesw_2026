@@ -1,470 +1,312 @@
 \documentclass[aspectratio=169]{beamer}
-\usetheme[progressbar=frametitle, sectionpage=none, numbering=fraction]{metropolis}
-
 \usepackage[T1]{fontenc}
-\usepackage[brazil]{babel}
-\usepackage[sfdefault, lining]{FiraSans}
+\usepackage{lmodern}
 \usepackage{booktabs}
 \usepackage{multirow}
+\usepackage{appendixnumberbeamer}
 \usepackage{tikz}
-\usetikzlibrary{arrows.meta, positioning, fit, backgrounds, calc}
+\usetikzlibrary{arrows.meta, fit, backgrounds}
 
 \graphicspath{{../figures/}}
 
-\definecolor{accent}{HTML}{257DE0}
-\definecolor{muted}{HTML}{666666}
-\setbeamercolor{progress bar}{fg=accent, bg=accent!20}
-\setbeamercolor{alerted text}{fg=accent}
+% Plain black on white: no navigation, no colors, page number only.
+\definecolor{muted}{gray}{0.4}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}[frame number]
+\setbeamercolor{structure}{fg=black}
+\setbeamercolor{normal text}{fg=black, bg=white}
+\setbeamercolor{alerted text}{fg=black}
+\setbeamerfont{alerted text}{series=\bfseries}
+\setbeamerfont{frametitle}{series=\bfseries}
+\setbeamerfont{title}{series=\bfseries}
 \setbeamertemplate{itemize items}{\textbullet}
+\setbeamertemplate{enumerate items}[default]
 \setlength{\leftmargini}{1.2em}
 
 % Numbers come from figures/numbers.tex, the same file the paper uses.
 \makeatletter
 \newcommand{\data}[1]{\@@input ../figures/#1 }
 \newcommand{\defval}[2]{\@namedef{val@#1}{#2}}
+\newcommand{\val}[1]{\@ifundefined{val@#1}{\textcolor{red}{\textbf{#1}}\@latex@warning{Undefined value #1}}{\@nameuse{val@#1}}}
 \makeatother
 \input{../figures/numbers.tex}
-% \nv{key}: a value from numbers.tex with a decimal comma.
-\ExplSyntaxOn
-\msg_new:nnn { slides } { undefined } { Undefined~value~#1 }
-\NewDocumentCommand { \nv } { m }
-  {
-    \cs_if_exist:cTF { val@#1 }
-      {
-        \tl_set:Nx \l_tmpa_tl { \use:c { val@#1 } }
-        \tl_replace_all:Nnn \l_tmpa_tl { . } { , }
-        \tl_use:N \l_tmpa_tl
-      }
-      { \textcolor{red}{\textbf{#1}} \msg_warning:nnn { slides } { undefined } { #1 } }
-  }
-\ExplSyntaxOff
 
-\newcommand{\fmt}[1]{\mbox{#1}}
-\newcommand{\QthreeKL}{\fmt{Q3\_K\_L}}
-\newcommand{\QfourKM}{\fmt{Q4\_K\_M}}
-\newcommand{\QsixK}{\fmt{Q6\_K}}
-\newcommand{\Qeight}{\fmt{Q8\_0}}
+\newcommand{\src}[1]{{\footnotesize\color{muted}(#1)}}
+\newcommand{\QthreeKL}{\mbox{Q3\_K\_L}}
+\newcommand{\QfourKM}{\mbox{Q4\_K\_M}}
+\newcommand{\QsixK}{\mbox{Q6\_K}}
+\newcommand{\Qeight}{\mbox{Q8\_0}}
 
-\title{Otimização de energia guiada por profiling}
-\subtitle{Inferência de LLMs quantizados no Raspberry Pi~5}
+\title{Profiling-Guided Energy Optimization of\\Quantized LLM Inference on Embedded ARM}
 \author{Pablo Alessandro Santos Hugen, Christian Regina Bobsin, Luigi Carro}
-\institute{Instituto de Informática -- UFRGS}
-\date{14 de dezembro de 2026}
+\institute{Institute of Informatics, UFRGS}
+\date{December 14, 2026}
 
 \begin{document}
 
 \maketitle
 
-\begin{frame}{Roteiro}
-  \begin{enumerate}
-    \item Motivação e lacuna
-    \item Metodologia: medição, protocolo, experimentos
-    \item Resultados: bytes, instruções, energia, clock, threads
-    \item Antes e depois
-    \item Próximos passos
-  \end{enumerate}
-\end{frame}
-
-%% ---------------------------------------------------------------------
-\section{Motivação}
-
-\begin{frame}{LLMs na borda: a energia por token importa}
+\begin{frame}{Quantization saves energy, but not monotonically}
   \begin{itemize}
-    \item LLMs estão saindo do datacenter: privacidade, latência, sem custo por consulta
-    \item Um Raspberry Pi~5 já decodifica modelos de 1 a 3~B parâmetros em taxa interativa {\footnotesize\color{muted}(Islam et~al., 2025)}
-    \item Em dispositivos a bateria, a energia por token define a autonomia
-    \item Quantização é a principal alavanca: até 79\% menos energia por token de FP16 para 3~bits {\footnotesize\color{muted}(Husom et~al., 2025)}
-    \item[] \ldots mas não é monotônica: alguns modelos de 3~bits gastam \alert{mais} que os de 4~bits, e o mecanismo ficou sem explicação
+    \item FP16 to 3 bits: up to 79\% less energy per token on a Raspberry Pi~4 \src{Husom et al., 2025}
+    \item Yet some 3-bit models cost more than 4-bit ones, and nobody explained why
+    \item Power meters show \emph{how much} energy a run used; PMU counters show \emph{why}
+    \item No study of LLMs on embedded devices combines the two
   \end{itemize}
 \end{frame}
 
-\begin{frame}{A lacuna: sabemos quanto, não por quê}
-  \begin{itemize}
-    \item Os estudos medem energia com instrumentos externos (Joulescope, Otii, medidor USB-C) ou telemetria do fabricante
-    \item Isso diz \emph{quanto} a execução gastou, não \emph{por quê}
-    \item O porquê está nos contadores de desempenho (PMU): IPC, stalls, falhas de cache, tráfego de DRAM
-    \item Nenhum estudo de LLM embarcado correlaciona esses contadores com energia
-    \item Reckers et~al.\ (2026): sem separar a energia do core da energia da memória, não dá para avaliar o efeito da quantização
-  \end{itemize}
-\end{frame}
-
-\begin{frame}{Abordagem: o laço de profiling}
+\begin{frame}{Approach: measure, explain, change, measure again}
   \centering
   \begin{tikzpicture}[
-      stage/.style={draw=accent, rounded corners=3pt, fill=accent!8, align=center, minimum width=40mm,
-                   minimum height=12mm, font=\small},
-      arr/.style={-{Stealth[length=2.2mm]}, thick, muted}]
-    \node[stage] (m) at (0, 1.7) {\textbf{Medir}\\tempo e energia};
-    \node[stage] (e) at (4.6, 0) {\textbf{Explicar}\\com os contadores};
-    \node[stage] (c) at (0, -1.7) {\textbf{Mudar}\\o que a explicação aponta};
-    \node[stage] (r) at (-4.6, 0) {\textbf{Medir de novo}\\antes $\times$ depois};
+      stage/.style={draw=black, align=center, minimum width=40mm, minimum height=12mm},
+      arr/.style={-{Stealth[length=2.2mm]}, thick}]
+    \node[stage] (m) at (0, 1.7) {\textbf{Measure}\\time and energy};
+    \node[stage] (e) at (4.6, 0) {\textbf{Explain}\\with PMU counters};
+    \node[stage] (c) at (0, -1.7) {\textbf{Change}\\what the counters point to};
+    \node[stage] (r) at (-4.6, 0) {\textbf{Measure again}\\before vs.\ after};
     \draw[arr] (m.east) to[bend left=18] (e.north);
     \draw[arr] (e.south) to[bend left=18] (c.east);
     \draw[arr] (c.west) to[bend left=18] (r.south);
     \draw[arr] (r.north) to[bend left=18] (m.west);
-    \node[font=\footnotesize, text=muted, align=center] at (0, 0) {contadores e PMIC\\no mesmo run};
   \end{tikzpicture}
 
-  \vspace{4mm}
-  \small
-  Alvo: \texttt{llama.cpp} (\texttt{ggml}) rodando Llama~3.2~1B em quatro formatos de quantização.\\
-  Visão DOD: um formato é um layout de dados, com dois custos: os bytes que atravessam a memória e as
-  instruções para desempacotá-los.
+  \vspace{5mm}
+  PMU counters and PMIC rail power, recorded in the same run
 \end{frame}
 
-%% ---------------------------------------------------------------------
-\section{Metodologia}
-
-\begin{frame}{Medição: contadores e energia no mesmo run}
+\begin{frame}{Counters and energy in the same run}
   \begin{columns}[c]
     \column{0.42\textwidth}
       \centering
       \begin{tikzpicture}[
           font=\scriptsize,
-          box/.style={draw=black!70, rounded corners=1.5pt, align=center, inner sep=3pt, minimum height=9mm,
-                      minimum width=24mm, fill=white},
-          hw/.style={box, fill=black!7},
-          arrow/.style={-{Stealth[length=1.6mm]}, black!75},
-          lab/.style={font=\tiny, black!75}]
-        \node[hw] (work) at (0, 2.6) {carga de trabalho\\cores $0..t{-}1$};
-        \node[hw] (fw) at (3.3, 2.6) {PMIC, via firmware\\VideoCore};
-        \node[box] (pmu) at (0, 1.1) {leitor de\\contadores};
-        \node[box] (sampler) at (3.3, 1.1) {amostrador\\core 3};
-        \node[box] (stats) at (1.65, -0.25) {integração,\\estatísticas};
+          box/.style={draw=black, align=center, inner sep=3pt, minimum height=9mm, minimum width=23mm},
+          arrow/.style={-{Stealth[length=1.6mm]}},
+          lab/.style={font=\tiny}]
+        \node[box, fill=black!7] (work) at (0, 2.6) {workload\\cores $0..t{-}1$};
+        \node[box, fill=black!7] (fw) at (3.1, 2.6) {PMIC, via the\\VideoCore firmware};
+        \node[box] (pmu) at (0, 1.1) {counter\\reader};
+        \node[box] (sampler) at (3.1, 1.1) {sampler\\core 3};
+        \node[box] (stats) at (1.55, -0.25) {integration,\\statistics};
         \begin{scope}[on background layer]
-          \node[draw=black!45, dashed, rounded corners=2pt, fit=(pmu)(sampler)(stats), inner sep=5pt] (flow) {};
+          \node[draw=black!50, dashed, fit=(pmu)(sampler)(stats), inner sep=5pt] {};
         \end{scope}
         \draw[arrow] (work) -- node[lab, left, pos=0.4] {PMU} (pmu);
         \draw[arrow, {Stealth[length=1.6mm]}-{Stealth[length=1.6mm]}] (fw) -- node[lab, right, pos=0.4] {mailbox} (sampler);
-        \draw[arrow] (pmu.south) |- node[lab, pos=0.3, left] {totais} (stats.west);
-        \draw[arrow] (sampler.south) |- node[lab, pos=0.3, right, align=left] {$I$, $V$\\${\approx}\,$\nv{rate}~Hz} (stats.east);
+        \draw[arrow] (pmu.south) |- node[lab, pos=0.3, left] {totals} (stats.west);
+        \draw[arrow] (sampler.south) |- node[lab, pos=0.3, right, align=left] {$I$, $V$\\${\approx}\,$\val{rate}~Hz} (stats.east);
       \end{tikzpicture}
     \column{0.56\textwidth}
-      \small
       \begin{itemize}
-        \item \texttt{perf stat}: ciclos, instruções, stalls de back-end e front-end, L1D refills, LL read misses
-        \item Tráfego de DRAM $\approx$ LL read misses $\times$ 64~B
-        \item PMIC: corrente e tensão de 12 trilhos pelo mailbox do firmware (\texttt{pmic\_read\_adc}),
-              ${\approx}\,$\nv{rate} amostras/s
-        \item Energia: integral trapezoidal de $P = I \cdot V$
-        \item Três grupos: \textbf{VDD\_CORE} (cluster e lógica do SoC), \textbf{DRAM} (2 trilhos LPDDR4X),
-              \textbf{outros}
+        \item \texttt{perf stat}: cycles, instructions, back-end stalls, LLC read misses ($\times$ 64~B = DRAM reads)
+        \item PMIC: current and voltage of 12 rails, \val{rate} samples/s
+        \item Rails grouped as VDD\_CORE, DRAM, and other
       \end{itemize}
   \end{columns}
 \end{frame}
 
-\begin{frame}{Protocolo}
+\begin{frame}{Setup}
   \begin{itemize}
-    \item Custo por token pela diferença de dois comprimentos:
-          \[ m_{\text{token}} = \frac{m(80) - m(16)}{64} \]
-          remove início do processo, carga do modelo e prefill
-    \item 3 runs por comprimento; erros padrão propagados (maior erro relativo da energia: \nv{sem-max}\%)
-    \item \texttt{taskset}: carga nos cores $0..t{-}1$, amostrador no core~3; clock fixo (mín = máx); resfriamento até 65~°C
-    \item Contexto de 512 tokens: o default reservava 2,7~GB de KV cache, causando pressão de memória e
-          +10--15~s por run
+    \item Raspberry Pi~5: 4$\times$ Cortex-A76 at 1.5--2.4~GHz, 4~GB LPDDR4X (17.1~GB/s), passive cooling
+    \item \texttt{llama.cpp}, Llama~3.2~1B Instruct in \QthreeKL, \QfourKM, \QsixK, \Qeight
+    \item Cost per token $= \bigl(m(80) - m(16)\bigr) / 64$: removes start-up, loading, and prefill; 3 runs each
+    \item 4 formats $\times$ 4 clocks on one core, plus \QfourKM{} and \Qeight{} with 1, 2, 4 threads at 1.5 and 2.4~GHz:
+          \val{configs} configurations, \val{runs} runs
   \end{itemize}
 \end{frame}
 
-\begin{frame}{Plataforma e modelos}
+\begin{frame}{Fewer bits do not mean lower cost}
   \begin{columns}[c]
-    \column{0.44\textwidth}
-      \footnotesize
-      \begin{tabular}{@{}ll@{}}
-        \toprule
-        Placa & Raspberry Pi~5, 4~GB, passiva \\
-        SoC & BCM2712, 16~nm \\
-        CPU & 4$\times$ Cortex-A76, 1,5--2,4~GHz \\
-        Caches & L1D 64~KB, L2 512~KB por core \\
-               & L3 de 2~MB compartilhada \\
-        Memória & LPDDR4X-4267, 17,1~GB/s \\
-        Software & \texttt{llama.cpp} \texttt{eb56575} \\
-        Modelo & Llama~3.2~1B Instruct \\
-        \bottomrule
-      \end{tabular}
-    \column{0.54\textwidth}
-      \centering
-      \includegraphics[width=\linewidth]{fig_composition.pdf}
-
-      \footnotesize
-      Receitas misturam formatos: \QthreeKL{} tem só 37\% dos bytes em Q3\_K
-      (média de 4,69 bits/peso, só 9,4\% menor que \QfourKM)
-  \end{columns}
-\end{frame}
-
-\begin{frame}{Quatro experimentos}
-  \begin{enumerate}
-    \item \textbf{Formatos}: \QthreeKL, \QfourKM, \QsixK, \Qeight{} a 2,4~GHz, 1 thread
-    \item \textbf{Atribuição}: \texttt{perf record} de L1D refills por função
-    \item \textbf{Clock}: 1,5 / 1,8 / 2,1 / 2,4~GHz, 1 thread, os quatro formatos
-    \item \textbf{Threads $\times$ clock}: 1, 2 e 4 threads a 1,5 e 2,4~GHz, \QfourKM{} e \Qeight
-  \end{enumerate}
-  \vspace{3mm}
-  Total: \nv{configs} configurações, \nv{runs} runs.
-\end{frame}
-
-%% ---------------------------------------------------------------------
-\section{Resultados}
-
-\begin{frame}{Cada token lê o modelo inteiro da DRAM}
-  \begin{columns}[c]
-    \column{0.45\textwidth}
-      \centering
-      \small
-      \begin{tabular}{@{}lrr@{}}
-        \toprule
-        & \textbf{Pesos} & \textbf{DRAM/token} \\
-        & (MB) & (MB) \\
-        \midrule
-        \QthreeKL & 725 & 736 \\
-        \QfourKM & 800 & 811 \\
-        \QsixK & 1014 & 1025 \\
-        \Qeight & 1313 & 1326 \\
-        \bottomrule
-      \end{tabular}
-    \column{0.53\textwidth}
-      \begin{itemize}
-        \item Leitura de DRAM por token = bytes de pesos + \nv{excess-lo}--\nv{excess-hi}\%
-        \item O menor modelo é \nv{l3-times}$\times$ maior que a L3: não há reuso de pesos entre tokens
-        \item Decode é GEMV: cada peso é lido uma vez e usado em uma só multiplicação-acumulação
-        \item \Qeight: 1,31~GB a 17,1~GB/s limita a 13~tokens/s, qualquer que seja o core
-      \end{itemize}
-  \end{columns}
-\end{frame}
-
-\begin{frame}{Menos bits não significa menos custo}
-  \begin{columns}[c]
-    \column{0.58\textwidth}
+    \column{0.56\textwidth}
       \includegraphics[width=\linewidth]{fig_cycles.pdf}
-    \column{0.40\textwidth}
-      \small
+    \column{0.42\textwidth}
       \begin{itemize}
-        \item \QthreeKL{} vs \QfourKM: \alert{+\nv{q3-inst-more}\% instruções} e \alert{+\nv{q3-energy-more}\% de energia} por token, com 9,4\% menos bytes
-        \item \Qeight: \nv{ipw-q8_0} instr./peso, códigos de 8 bits direto no produto escalar
-        \item k-quants: \nv{ipw-lo}--\nv{ipw-hi} instr./peso para extrair bits e reescalar sub-blocos
-        \item Q3\_K nem é reempacotado: usa o \texttt{vec\_dot} genérico
+        \item Every token reads the whole model from DRAM (+\val{excess-lo}--\val{excess-hi}\%)
+        \item \QthreeKL{} vs.\ \QfourKM: 9.4\% fewer bytes, but \alert{+\val{q3-inst-more}\% instructions} and
+              \alert{+\val{q3-energy-more}\% energy}
+        \item Unpacking bit planes costs \val{ipw-lo}--\val{ipw-hi} instructions per weight, against \val{ipw-q8_0} for \Qeight
       \end{itemize}
   \end{columns}
 \end{frame}
 
-\begin{frame}{Dois regimes de execução}
+\begin{frame}{Two regimes: instruction bound and memory bound}
   \begin{columns}[c]
-    \column{0.58\textwidth}
+    \column{0.56\textwidth}
       \includegraphics[width=\linewidth]{fig_roofline.pdf}
-    \column{0.40\textwidth}
-      \small
+    \column{0.42\textwidth}
       \begin{itemize}
-        \item Roofline em ciclos: IPC $\times$ instruções por byte de DRAM
-        \item k-quants: IPC \nv{kipc-lo}--\nv{kipc-hi}, stalls em \nv{kstall-lo}--\nv{kstall-hi}\% dos ciclos:
-              limitados por \alert{instruções}
-        \item \Qeight: IPC \nv{ipc-q8_0}, stalls em \nv{stall-q8_0}\%, \nv{bw-q8_0}~GB/s: limitado por \alert{memória}
-        \item A 1,5~GHz, o IPC do \Qeight{} sobe para \nv{ipc15-q8_0}: a memória entrega mais bytes por ciclo
+        \item k-quants: IPC \val{kipc-lo}--\val{kipc-hi}, \val{kstall-lo}--\val{kstall-hi}\% stalls:
+              \alert{instruction bound}
+        \item \Qeight: IPC \val{ipc-q8_0}, \val{stall-q8_0}\% stalls, \val{bw-q8_0}~GB/s:
+              \alert{memory bound}
       \end{itemize}
   \end{columns}
 \end{frame}
 
-\begin{frame}{Onde vai a energia}
+\begin{frame}{Waiting for memory costs more than the memory}
   \begin{columns}[c]
-    \column{0.58\textwidth}
+    \column{0.56\textwidth}
       \includegraphics[width=\linewidth]{fig_energy.pdf}
-    \column{0.40\textwidth}
-      \small
+    \column{0.42\textwidth}
       \begin{itemize}
-        \item VDD\_CORE: \nv{coreshare-lo}--\nv{coreshare-hi}\% do total; DRAM: só \nv{dramshare-lo}--\nv{dramshare-hi}\%
-              (${\approx}\,$\nv{dram-pj}~pJ/byte)
-        \item O core parado não fica mais barato: a 2,4~GHz, \QsixK{} (\nv{stall-q6_k}\% de stalls) e
-              \Qeight{} (\nv{stall-q8_0}\%) puxam os mesmos \nv{pw-q8_0}~W
-        \item \Qeight: ${\approx}\,$\nv{stallmj-q8_0}~mJ por token com o core esperando,
-              \nv{stalldram-q8_0}$\times$ a energia da DRAM
+        \item A stalled core is not cheaper: at 2.4~GHz, \QsixK{} (\val{stall-q6_k}\% stalls) and \Qeight{}
+              (\val{stall-q8_0}\%) both draw \val{pw-q8_0}~W
+        \item \Qeight: about \val{stallmj-q8_0}~mJ per token spent waiting, \alert{\val{stalldram-q8_0}$\times$ the DRAM energy}
+        \item DRAM: only \val{dramshare-lo}--\val{dramshare-hi}\% of the total
       \end{itemize}
-      \vspace{2mm}
-      \alert{Os bytes são baratos; esperar por eles, não.}
   \end{columns}
 \end{frame}
 
-\begin{frame}{Clock: o core economiza, a placa nem tanto}
+\begin{frame}{Lower clock: the core saves, the board less}
   \centering
   \includegraphics[width=\linewidth]{fig_dvfs.pdf}
 
-  \small
+  \raggedright
   \begin{itemize}
-    \item 2,4 $\to$ 1,5~GHz: tensão \nv{v-2400} $\to$ \nv{v-1500}~V; potência do core cai \nv{pow-ratio-lo}--\nv{pow-ratio-hi}$\times$
-    \item Energia do core: $-$\nv{kcore-lo}--\nv{kcore-hi}\% nos k-quants, $-$\nv{q8-core}\% no \Qeight{}
-          (que perde só \nv{q8-time}\% em tempo)
-    \item Na placa toda, só $-$\nv{tsave-lo}--\nv{tsave-hi}\%: os outros trilhos (${\approx}\,$1,1~W) cobram por tempo
+    \item 2.4 $\to$ 1.5~GHz: core energy $-$\val{kcore-lo}--\val{kcore-hi}\% (k-quants), $-$\val{q8-core}\% (\Qeight, +\val{q8-time}\% time)
+    \item Whole board: only $-$\val{tsave-lo}--\val{tsave-hi}\%: the other rails (\val{otherw-lo}--\val{otherw-hi}~W) charge for time
   \end{itemize}
 \end{frame}
 
-\begin{frame}{Threads: dependem do regime}
+\begin{frame}{Threads help only when compute bound}
   \begin{columns}[c]
-    \column{0.54\textwidth}
+    \column{0.56\textwidth}
       \includegraphics[width=\linewidth]{fig_threads.pdf}
-    \column{0.44\textwidth}
-      \small
+    \column{0.42\textwidth}
       \begin{itemize}
-        \item \QfourKM: 4 threads decodificam \nv{speedup4-1500-q4_k_m}$\times$ mais rápido a 1,5~GHz; os outros
-              trilhos cobram menos tempo e a energia total cai \nv{q4-tsave}\%
-        \item Com 4 threads, \QfourKM{} também esbarra na banda: stalls em \nv{stall4-1500-q4_k_m}--\nv{stall4-2400-q4_k_m}\% dos ciclos
-        \item \Qeight{} já é limitado por memória com 1 thread: com 4 threads a 2,4~GHz,
-              \alert{+\nv{q8-t4-slower}\% de tempo e +\nv{q8-t4-more}\% de energia}, só somando ciclos parados
+        \item \QfourKM{} at 1.5~GHz: 4 threads are \val{speedup4-1500-q4_k_m}$\times$ faster and use
+              \val{q4-tsave}\% less energy
+        \item \Qeight{} at 2.4~GHz: 4 threads are \val{q8-t4-slower}\% slower and use \val{q8-t4-more}\% more energy;
+              they only add stalled cycles
       \end{itemize}
   \end{columns}
 \end{frame}
 
-%% ---------------------------------------------------------------------
-\section{Antes e depois}
-
-\begin{frame}{Antes e depois: o laço fechado}
+\begin{frame}{Before and after: \val{save-lo}--\val{save-hi}\% less energy}
   \centering
-  \footnotesize
-  \begin{tabular}{@{}lllrrrrrrr@{}}
+  \small
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{rrrrrrrr}
     \toprule
-    & & & & & \multicolumn{4}{c}{\textbf{Energia por token (mJ)}} & \\
-    \cmidrule(lr){6-9}
-    & \textbf{Threads} & \textbf{Clock} & \textbf{ms} & \textbf{Stalls} & \textbf{Core (parado)} & \textbf{DRAM}
-      & \textbf{Outros} & \textbf{Total} & \textbf{$\Delta$} \\
+    & & & & \multicolumn{4}{c}{\textbf{Energy per token (mJ)}} \\
+    \cmidrule(lr){5-8}
+    \textbf{Threads} & \textbf{GHz} & \textbf{ms} & \textbf{Stalls (\%)} & \textbf{Core (stalled)} & \textbf{DRAM}
+      & \textbf{Other} & \textbf{Total} \\
     \midrule
-    \multirow{3}{*}{\Qeight} & 4 (default) & 2,4~GHz & 124 & 88\% & 544 (476) & 49 & 156 & 750 & \\
-    & 1 & 2,4~GHz & 111 & 63\% & 394 (248) & 43 & 135 & 571 & $-$\nv{t1save-q8_0}\% \\
-    & 1 & 1,5~GHz & 140 & 54\% & 241 (130) & 48 & 171 & \textbf{460} & $-$\nv{save-q8_0}\% \\
-    \midrule
-    \multirow{2}{*}{\QfourKM} & 4 (default) & 2,4~GHz & 78 & 54\% & 404 (218) & 31 & 99 & 535 & \\
-    & 4 & 1,5~GHz & 91 & 45\% & 278 (124) & 34 & 106 & \textbf{418} & $-$\nv{save-q4_k_m}\% \\
+    \data{tab_before_after}
     \bottomrule
   \end{tabular}
 
-  \vspace{2mm}
+  \vspace{3mm}
   \raggedright
-  \small
+  \normalsize
   \begin{itemize}
-    \item \textbf{Medi}: \nv{stall4-2400-q8_0}\% dos ciclos parados; \nv{ref-stallmj-q8_0} de \nv{ref-mj-q8_0}~mJ eram core esperando memória
-    \item \textbf{Mudei}: tirei as 3 threads que só esperavam e baixei o clock da espera
-    \item \textbf{Resultado}: $-$\nv{save-q8_0}\% de energia, +\nv{slow-q8_0}\% de tempo. A economia vem toda do core
-          ($-$\nv{dcore-q8_0}~mJ); a DRAM fica igual ($-$\nv{ddram-q8_0}~mJ), porque os bytes são os mesmos
+    \item \textbf{Measured} (default, 4 threads at 2.4~GHz): \val{stall4-2400-q8_0}\% of cycles stalled;
+          \val{ref-stallmj-q8_0} of \val{ref-mj-q8_0}~mJ spent waiting
+    \item \textbf{Changed}: 1 thread ($-$\val{t1save-q8_0}\%, and faster), then 1.5~GHz
+    \item \textbf{Result}: $-$\val{save-q8_0}\% energy, +\val{slow-q8_0}\% time; core $-$\val{dcore-q8_0}~mJ,
+          DRAM $-$\val{ddram-q8_0}~mJ (same bytes)
   \end{itemize}
 \end{frame}
 
-\begin{frame}{E os ``outros''?}
+\begin{frame}{Other rails: little can be switched off}
   \begin{columns}[c]
-    \column{0.5\textwidth}
-      \small
+    \column{0.40\textwidth}
       \begin{itemize}
-        \item Em idle, os outros trilhos somam \nv{idle-other}~W; só wifi (\nv{idle-wifi}~W) e HDMI (\nv{idle-hdmi}~W)
-              dá para desligar
-        \item O resto alimenta o SoC e as fontes de sistema e I/O (1,1, 1,8 e 3,3~V)
-        \item Os dois extremos já estão medidos: soma dos trilhos (nada desligado) e acima do idle (tudo descontado).
-              Desligar periféricos fica entre os dois
-        \item \Qeight: 1 thread a 1,5~GHz é a melhor nos dois. \QfourKM: 2 e 4 threads empatam na soma;
-              acima do idle, 2 threads vencem
+        \item \val{idle-other}~W at idle; only Wi-Fi (\val{idle-wifi}~W) and HDMI (\val{idle-hdmi}~W) can be turned off
+        \item Rail sum (nothing off) and above idle (everything off) bound every case
+        \item \Qeight: same best setting in both. \QfourKM: 2 vs.\ 4 threads flips
       \end{itemize}
-    \column{0.48\textwidth}
+    \column{0.58\textwidth}
       \centering
       \footnotesize
-      Energia por token a 1,5~GHz (mJ)\\[1mm]
-      \begin{tabular}{@{}lrrrr@{}}
+      Energy per token at 1.5~GHz (mJ)\\[1mm]
+      \setlength{\tabcolsep}{4pt}
+      \begin{tabular}{lrrrr}
         \toprule
-        & \textbf{Thr.} & \textbf{ms} & \textbf{Soma} & \textbf{Acima do idle} \\
+        \textbf{Format} & \textbf{Threads} & \textbf{ms} & \textbf{Rail sum} & \textbf{Above idle} \\
         \midrule
-        \multirow{3}{*}{\QfourKM} & 1 & 212 & $605 \pm 17$ & $238 \pm 7$ \\
-        & 2 & 111 & $421 \pm 12$ & $\mathbf{229 \pm 6}$ \\
-        & 4 & 91 & $\mathbf{418 \pm 16}$ & $259 \pm 4$ \\
-        \midrule
-        \Qeight & 1 & 140 & $460 \pm 21$ & $218 \pm 10$ \\
+        \data{tab_idle_sensitivity}
         \bottomrule
       \end{tabular}
   \end{columns}
 \end{frame}
 
-\begin{frame}{Mudanças no código que já tentamos (preliminar)}
-  \small
-  Antes do sweep final, três transformações DOD nos kernels do \texttt{ggml}
-  {\color{muted}(protocolo antigo: sem integração de energia e com pressão de memória)}:
+\begin{frame}{Code changes tried so far (preliminary)}
   \begin{itemize}
-    \item \textbf{Prefetch por software} no GEMV: +166\% de falhas na L1D, +6\% de tempo no \QfourKM{}:
-          o prefetcher de hardware já acompanha o fluxo sequencial
-    \item \textbf{\texttt{MADV\_HUGEPAGE}} no \texttt{mmap} do modelo: falhas de dTLB inalteradas
-    \item \textbf{Reordenar o \texttt{block\_q6\_Kx8}} (campos quentes primeiro): +16\% de falhas na L1D,
-          +9\% de tempo: o kernel lê a escala \texttt{d} primeiro, e a ordem de acesso quebrou
+    \item Software prefetch in the GEMV loop: +6\% time; the hardware prefetcher already streams the blocks
+    \item \texttt{MADV\_HUGEPAGE} on the model mapping: dTLB misses unchanged
+    \item Hot fields first in \texttt{block\_q6\_Kx8}: +9\% time; the kernel reads the scale \texttt{d} first
   \end{itemize}
   \vspace{2mm}
-  O \texttt{ggml} já segue DOD: alocação em arena, nenhum \texttt{malloc} no decode, blocos reempacotados
-  lidos em sequência. Os contadores explicam o resto: os k-quants são limitados por instruções, não pelo
-  layout na memória.
+  {\small\color{muted} Older protocol: memory pressure, no energy integration.}
 \end{frame}
 
-%% ---------------------------------------------------------------------
-\section{Próximos passos}
+\begin{frame}{Takeaways}
+  \begin{itemize}
+    \item Counters and rail power from the same run show where each token's energy goes
+    \item Bit width does not predict cost: the layout sets the bytes and the instructions
+    \item The waste is waiting: fewer threads and a lower clock cut \val{save-lo}--\val{save-hi}\%, almost all on the core
+  \end{itemize}
+\end{frame}
 
-\begin{frame}{Próximos passos: mudar o software}
+\begin{frame}{Next: change the code}
   \begin{enumerate}
-    \item \textbf{Ablação do layout} (\texttt{--no-repack}, flag que já existe): mesmo modelo, mesmos bits, só o
-          layout na memória muda. Antes e depois DOD puro, menos de 1~h de Pi
-    \item \textbf{Ponto de operação por fase}: prefill é limitado por computação (2,4~GHz, 4 threads), decode por
-          memória (1,5~GHz, 1--2 threads). O \texttt{llama.cpp} já separa as threads (\texttt{-t}, \texttt{-tb});
-          o clock exige um patch pequeno ou um governor guiado pelos contadores
-    \item Remedir com wifi, Bluetooth e HDMI desligados
-    \item Validar o PMIC contra um medidor externo
+    \item Layout ablation (\texttt{--no-repack}): same bits, different memory layout; under 1~h on the Pi
+    \item Per-phase operating point: fast clock for compute-bound prefill, slow for memory-bound decode
+    \item Re-measure with Wi-Fi, Bluetooth, and HDMI off; check the PMIC against an external meter
   \end{enumerate}
-  \vspace{3mm}
-  \alert{Qual mudança de software vale mais para a versão final?}
-\end{frame}
-
-\begin{frame}{Limitações}
-  \begin{itemize}
-    \item Um modelo, uma versão do \texttt{llama.cpp}, uma placa
-    \item PMIC não validado contra medidor externo; exclui perdas de conversão e periféricos ligados direto nos 5~V
-    \item Tráfego de DRAM estimado por LL read misses (só leituras)
-    \item ${\approx}\,$\nv{rate} amostras/s: o custo por token sai de diferenças de 64 tokens
-    \item Clock mínimo exposto: 1,5~GHz
-    \item A heurística saiu dos próprios dados e ainda não tem validação independente; qualidade da saída fora do protocolo
-  \end{itemize}
-\end{frame}
-
-\begin{frame}{Conclusão}
-  \begin{itemize}
-    \item Contadores e PMIC no mesmo run mostram para onde vão o tempo e a energia de cada token
-    \item Bits não preveem custo: o layout define bytes e instruções (\QthreeKL{} gasta +\nv{q3-energy-more}\% que \QfourKM)
-    \item O desperdício está na espera: o core parado custa o mesmo que o ativo
-          (\Qeight: \nv{stalldram-q8_0}$\times$ a energia da DRAM)
-    \item Mudando threads e clock: $-$\nv{save-lo} a $-$\nv{save-hi}\% de energia por token em relação ao default,
-          quase toda no core
-  \end{itemize}
-\end{frame}
-
-\begin{frame}[standout]
-  Obrigado!\\[2mm]
-  {\normalsize Perguntas e discussão}
+  \vspace{5mm}
+  \alert{Which code change should the final version use?}
 \end{frame}
 
 \appendix
 
-\begin{frame}{Reserva: todas as configurações}
+\begin{frame}{Backup: all configurations}
   \begin{columns}[c]
-    \column{0.58\textwidth}
+    \column{0.56\textwidth}
       \includegraphics[width=\linewidth]{fig_pareto.pdf}
-    \column{0.40\textwidth}
-      \small
+    \column{0.42\textwidth}
       \begin{itemize}
-        \item Fronteira de Pareto: \QfourKM{} com 2 ou 4 threads
-        \item Menor energia: \QfourKM, 4 threads, 1,5~GHz: \nv{best-mj}~mJ e \nv{best-ms}~ms por token
-              (\nv{best-tps} tokens/s)
-        \item 2 e 4 threads empatam dentro do erro padrão
+        \item Lowest energy: \QfourKM, \val{best-q4_k_m}: \val{best-mj}~mJ, \val{best-ms}~ms per token
+        \item 2 and 4 threads tie within the standard error
       \end{itemize}
   \end{columns}
 \end{frame}
 
-\begin{frame}{Reserva: de onde vêm as falhas de cache}
+\begin{frame}{Backup: model files mix formats}
   \begin{columns}[c]
-    \column{0.58\textwidth}
-      \includegraphics[width=\linewidth]{fig_attribution.pdf}
-    \column{0.40\textwidth}
-      \small
+    \column{0.56\textwidth}
+      \includegraphics[width=\linewidth]{fig_composition.pdf}
+    \column{0.42\textwidth}
       \begin{itemize}
-        \item Kernels GEMV, que leem os pesos: \nv{gemv-lo}--\nv{gemv-hi}\% das L1D refills amostradas
-        \item \QthreeKL: os tensores de 3 bits causam só \nv{q3k-share}\% das refills, contra \nv{q3q6-share}\% da
-              projeção de saída em Q6\_K
-        \item A amostragem cobre o run inteiro, incluindo carga e prefill
+        \item \QthreeKL{} holds only 37\% of its bytes in Q3\_K: 4.69 bits per weight
+        \item Q3\_K tensors use the generic \texttt{vec\_dot}, not a repacked GEMV
       \end{itemize}
   \end{columns}
+\end{frame}
+
+\begin{frame}{Backup: where the L1D refills come from}
+  \begin{columns}[c]
+    \column{0.56\textwidth}
+      \includegraphics[width=\linewidth]{fig_attribution.pdf}
+    \column{0.42\textwidth}
+      \begin{itemize}
+        \item GEMV kernels: \val{gemv-lo}--\val{gemv-hi}\% of sampled refills
+        \item \QthreeKL: \val{q3k-share}\% from its 3-bit tensors, \val{q3q6-share}\% from the Q6\_K output projection
+      \end{itemize}
+  \end{columns}
+\end{frame}
+
+\begin{frame}{Backup: limitations}
+  \begin{itemize}
+    \item One model, one \texttt{llama.cpp} version, one board
+    \item PMIC not checked against an external meter; excludes conversion losses and 5~V peripherals
+    \item DRAM traffic estimated from LLC read misses (reads only)
+    \item \val{rate} samples/s: per-token cost comes from 64-token differences
+    \item Lowest available clock: 1.5~GHz
+    \item The heuristic comes from the same data; output quality not measured
+  \end{itemize}
 \end{frame}
 
 \end{document}
