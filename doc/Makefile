@@ -4,9 +4,10 @@ FLAGS    = -interaction=nonstopmode -halt-on-error
 SRCDIR   = src
 BUILDDIR = build
 OUT      = $(BUILDDIR)/main.pdf
+SLIDES   = $(BUILDDIR)/slides.pdf
 GEN      = $(wildcard figures/*.pdf) $(wildcard figures/*.tex)
 
-.PHONY: all clean watch figures
+.PHONY: all clean watch figures slides
 
 all: $(OUT)
 
@@ -17,6 +18,13 @@ $(OUT): $(SRCDIR)/main.tex $(SRCDIR)/references.bib $(GEN) | $(BUILDDIR)
 	cd $(BUILDDIR) && $(BIB) main
 	cd $(BUILDDIR) && $(TEX) $(FLAGS) main.tex
 	cd $(BUILDDIR) && $(TEX) $(FLAGS) main.tex
+
+slides: $(SLIDES)
+
+$(SLIDES): slides/slides.tex $(GEN) | $(BUILDDIR)
+	cp slides/slides.tex $(BUILDDIR)/
+	cd $(BUILDDIR) && $(TEX) $(FLAGS) slides.tex
+	cd $(BUILDDIR) && $(TEX) $(FLAGS) slides.tex
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
