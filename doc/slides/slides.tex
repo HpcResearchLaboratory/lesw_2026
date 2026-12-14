@@ -49,7 +49,7 @@
   \begin{itemize}
     \item FP16 to 3 bits: up to 79\% less energy per token on a Raspberry Pi~4 \src{Husom et al., 2025}
     \item Yet some 3-bit models cost more than 4-bit ones, and the mechanism was not identified
-    \item Power meters show \emph{how much} energy a run used; PMU counters show \emph{why}
+    \item Power meters show \emph{how much} energy a run used; performance monitoring unit (PMU) counters show \emph{why}
     \item No study of LLMs on embedded devices that we know of combines the two
   \end{itemize}
 \end{frame}
@@ -70,11 +70,11 @@
   \end{tikzpicture}
 
   \vspace{4mm}
-  PMU counters and PMIC rail power, recorded in the same run
+  PMU counters and power-management IC (PMIC) rail power, recorded in the same run
 
   \vspace{2mm}
-  DOD view: a quantization format is a data layout that costs\\
-  the bytes it moves and the instructions to unpack them
+  Data-Oriented Design view: a quantization format is a data layout\\
+  that costs the bytes it moves and the instructions to unpack them
 \end{frame}
 
 \begin{frame}{Counters and energy in the same run}
@@ -111,13 +111,8 @@
 \begin{frame}{Setup}
   \begin{itemize}
     \item Raspberry Pi~5: 4$\times$ Cortex-A76 at 1.5--2.4~GHz, 4~GB LPDDR4X (17.1~GB/s), passive cooling
-    \item \texttt{llama.cpp}, Llama~3.2~1B Instruct in four formats:
-      \begin{itemize}
-        \item \Qeight: 8-bit codes, one scale per 32 weights
-        \item k-quants (\QsixK, \QfourKM, \QthreeKL): 3--6-bit codes, some split into bit planes,
-              with a scale per sub-block of 16 or 32 weights
-        \item Suffixes \_M and \_L: recipes that keep sensitive tensors at more bits
-      \end{itemize}
+    \item \texttt{llama.cpp}, Llama~3.2~1B Instruct in \QthreeKL, \QfourKM, \QsixK, \Qeight{}
+          (\_M and \_L: recipes that keep sensitive tensors at more bits)
     \item Cost per token $= \bigl(m(80) - m(16)\bigr) / 64$: removes start-up, loading, and prefill; 3 runs each
     \item 4 formats $\times$ 4 clocks on one core, plus \QfourKM{} and \Qeight{} with 1, 2, 4 threads at 1.5 and 2.4~GHz:
           \val{configs} configurations, \val{runs} runs
@@ -131,7 +126,8 @@
     \column{0.42\textwidth}
       \begin{itemize}
         \item \Qeight: 8-bit codes go straight into the dot-product instruction
-        \item Q5\_K and Q6\_K split each code into 4 bits and a high-bit plane; Q3\_K into 2 bits and a 1-bit mask
+        \item k-quants (Q3\_K to Q6\_K): 256-weight blocks with a scale per sub-block; Q5\_K and Q6\_K split each
+              code into 4 bits and a high-bit plane, Q3\_K into 2 bits and a 1-bit mask
         \item Fewer bits move fewer bytes, but take more instructions to rebuild each weight
       \end{itemize}
   \end{columns}
@@ -156,14 +152,14 @@
   \end{columns}
 \end{frame}
 
-\begin{frame}{Two regimes: instruction bound and memory bound}
+\begin{frame}{Two regimes: compute bound and memory bound}
   \begin{columns}[c]
     \column{0.56\textwidth}
       \includegraphics[width=\linewidth]{fig_roofline.pdf}
     \column{0.42\textwidth}
       \begin{itemize}
         \item k-quants: IPC \val{kipc-lo}--\val{kipc-hi}, \val{kstall-lo}--\val{kstall-hi}\% stalls:
-              \alert{instruction bound}
+              \alert{compute bound}, limited by instruction throughput
         \item \Qeight: IPC \val{ipc-q8_0}, \val{stall-q8_0}\% stalls, \val{bw-q8_0}~GB/s:
               \alert{memory bound}
         \item At 1.5~GHz (hollow point), the IPC of \Qeight{} rises to \val{ipc15-q8_0}: memory delivers
@@ -193,7 +189,8 @@
 
   \raggedright
   \begin{itemize}
-    \item 2.4 $\to$ 1.5~GHz: core energy $-$\val{kcore-lo}--\val{kcore-hi}\% (k-quants), $-$\val{q8-core}\% (\Qeight, +\val{q8-time}\% time)
+    \item 2.4 $\to$ 1.5~GHz: core energy $-$\val{kcore-lo}--\val{kcore-hi}\% at +\val{ktime-lo}--\val{ktime-hi}\% time
+          (k-quants), but $-$\val{q8-core}\% at only +\val{q8-time}\% time (\Qeight): memory-bound code loses little speed
     \item Whole board: only $-$\val{tsave-lo}--\val{tsave-hi}\%: the other rails (\val{otherw-lo}--\val{otherw-hi}~W) charge for time
   \end{itemize}
 \end{frame}
@@ -209,6 +206,9 @@
         \item \Qeight{} at 2.4~GHz: 4 threads are \val{q8-t4-slower}\% slower and use \val{q8-t4-more}\% more energy;
               they only add stalled cycles
       \end{itemize}
+      \vspace{2mm}
+      {\footnotesize\color{muted} With 2 or 4 threads, the 2.4~GHz runs throttle to \val{eff-lo}--\val{eff-hi}~GHz
+      on this passively cooled board.}
   \end{columns}
 \end{frame}
 
@@ -218,8 +218,8 @@
       \small
       \begin{itemize}
         \item \val{idle-other}~W at idle; Wi-Fi (\val{idle-wifi}~W) and HDMI (\val{idle-hdmi}~W) are the easy parts
-              to turn off, the rest feeds the SoC and system supplies
-        \item Rail sum (nothing off) and above idle (everything off) bound every case
+              to turn off; the rest feeds the SoC and system supplies
+        \item Rail sum (nothing off) and above idle (all idle power subtracted) bound every case
         \item \Qeight: same best setting in both. \QfourKM: 2 vs.\ 4 threads flips
       \end{itemize}
     \column{0.58\textwidth}
@@ -239,7 +239,7 @@
 
 \begin{frame}{Before and after: \val{save-lo}--\val{save-hi}\% less energy}
   \centering
-  \small
+  \footnotesize
   \setlength{\tabcolsep}{5pt}
   \begin{tabular}{rrrrrrrr}
     \toprule
@@ -250,25 +250,25 @@
     \midrule
     \data{tab_before_after}
     \bottomrule
-  \end{tabular}\\[1mm]
-  {\footnotesize\color{muted} Runs with 2 or 4 threads at 2.4~GHz throttle to \val{eff-lo}--\val{eff-hi}~GHz on this
-  passively cooled board.}
+  \end{tabular}
 
-  \vspace{2mm}
   \raggedright
-  \normalsize
-  \begin{itemize}
-    \item \textbf{Measured} (default, 4 threads at 2.4~GHz): \val{stall4-2400-q8_0}\% of cycles stalled;
-          an estimated \val{ref-stallmj-q8_0} of \val{ref-mj-q8_0}~mJ in stalled cycles
+  \small
+  \begin{itemize}\setlength{\itemsep}{1pt}
+    \item \textbf{\Qeight{} measured} (default, 4 threads at 2.4~GHz, throttled): \val{stall4-2400-q8_0}\% of cycles
+          stalled; an estimated \val{ref-stallmj-q8_0} of \val{ref-mj-q8_0}~mJ in stalled cycles
     \item \textbf{Changed}: 1 thread ($-$\val{t1save-q8_0}\%, and faster), then 1.5~GHz
     \item \textbf{Result}: $-$\val{save-q8_0}\% energy, +\val{slow-q8_0}\% time; core $-$\val{dcore-q8_0}~mJ,
           DRAM $-$\val{ddram-q8_0}~mJ (same bytes)
+    \item \textbf{\QfourKM}: 1.5~GHz alone, $-$\val{save-q4_k_m}\% energy at +\val{slow-q4_k_m}\% time
   \end{itemize}
+  {\footnotesize\color{muted} The ``after'' rows are the best of the \val{configs} measured configurations,
+  not yet validated on fresh runs.}
 \end{frame}
 
-\begin{frame}{Layout tweaks did not help: k-quants are instruction bound}
+\begin{frame}{Layout tweaks did not help: k-quants are compute bound}
   \begin{itemize}
-    \item Software prefetch in the GEMV loop: slower; the hardware prefetcher already streams the blocks
+    \item Software prefetch in the matrix--vector (GEMV) loop: slower; the hardware prefetcher already streams the blocks
     \item \texttt{MADV\_HUGEPAGE} on the model mapping: dTLB misses unchanged
     \item Hot fields first in \texttt{block\_q6\_Kx8}: slower; the kernel reads the scale \texttt{d} first
   \end{itemize}
